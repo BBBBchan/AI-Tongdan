@@ -40,6 +40,16 @@ async def test_complete_multi_minute_story_preserves_setup_and_ending(story, mon
 
 
 async def test_short_candidate_expands_then_matures_without_duplicate(story, monkeypatch):
+    from clipper import candidate_maturity as maturity
+    following = story.store.add_event(story.sid, "transcript", 380, 390, "排队结束了，我们换个话题。")
+    reviews = []
+    async def review(*args):
+        reviews.append(args)
+        assert any(e["id"] == following for e in args[3])
+        return {"ready": True, "checks": {key: True for key in maturity.CHECKS},
+                "closing_evidence_ids": [story.ending], "following_evidence_ids": [following],
+                "reason": "已经排队成功，后续明确换了话题。"}
+    monkeypatch.setattr(maturity, "review_candidate", review)
     story.store.update_session(story.sid, status="live")
     short = {**story.proposal, "start": 99, "end": 115, "evidence_ids": [story.quote]}
     respond(monkeypatch, story, short)
@@ -51,6 +61,8 @@ async def test_short_candidate_expands_then_matures_without_duplicate(story, mon
     assert (b["start"], b["end"]) == (15, 365)
     c, = await story.detector.analyze(story.sid, end=425)
     assert c["id"] == a["id"] and c["status"] == "ready"
+    assert len(reviews) == 1 and c["maturity_review"]["status"] == "approved"
+    story.store.create_job(c["id"], story.sid, anchor=c, options={})
     assert await story.detector.analyze(story.sid, end=500) == []
     assert len(story.store.anchors(story.sid)) == 1
 
@@ -70,6 +82,21 @@ async def test_final_stopped_session_releases_complete_tail(story, monkeypatch):
     story.store.update_session(story.sid, status="stopped")
     b, = await story.detector.analyze(story.sid, end=380)
     assert b["id"] == a["id"] and b["status"] == "ready"
+
+
+async def test_final_nomination_cannot_override_negative_maturity_review(story, monkeypatch):
+    from clipper.candidate_maturity import VERSION
+    respond(monkeypatch, story, story.proposal)
+    story.store.update_session(story.sid, status="live")
+    a, = await story.detector.analyze(story.sid, end=380)
+    previous = {"version": VERSION, "status": "needs_changes",
+                "result": {"ready": False, "reason": "故事仍在发展"}}
+    story.store.update_anchor(a["id"], maturity_review=previous,
+                             review_reason="收尾复核未通过，保留候选：故事仍在发展")
+    story.store.update_session(story.sid, status="stopped")
+    assert await story.detector.analyze(story.sid, end=380) == []
+    result = story.store.anchor(a["id"])
+    assert result["status"] == "candidate" and result["maturity_review"] == previous
 
 
 @pytest.mark.parametrize("lock", ["job", "manual", "edit"])

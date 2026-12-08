@@ -31,7 +31,7 @@ def response():
         {"start": 1.5, "end": 1.8, "text": "世"},
         {"start": 2.1, "end": 2.2, "text": "界"},
     ], "model": review.MODEL, "aligner": review.ALIGNER,
-        "duration": 4., "timing_basis": "forced_alignment"}
+        "duration": 4., "timing_basis": "forced_alignment", "language_policy": "auto"}
 
 
 def wav_file(path, *, silent=False, seconds=4):
@@ -103,7 +103,7 @@ async def test_full_clip_replaces_caption_events_with_real_word_boundaries(tmp_p
         assert payload["context"] == "B站直播。主播名：阿梓。"
         assert "旧的错误字幕" not in request.content.decode()
         assert "模型生成的错误标题" not in request.content.decode()
-        assert payload["language"] == "Chinese"
+        assert payload["language"] == "auto"
         assert base64.b64decode(payload["audio_base64"])[:4] == b"RIFF"
         return httpx.Response(200, json=response())
 

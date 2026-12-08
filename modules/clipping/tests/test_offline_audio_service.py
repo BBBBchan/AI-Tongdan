@@ -112,7 +112,7 @@ def test_pcm_rejects_malformed_or_truncated_recordings(data):
 
 
 def alignment(text="你好。", spans=((.1, .3, "你"), (.3, .7, "好"))):
-    return SimpleNamespace(text=text, time_stamps=SimpleNamespace(items=[
+    return SimpleNamespace(text=text, language="Chinese", time_stamps=SimpleNamespace(items=[
         SimpleNamespace(start_time=a, end_time=b, text=t) for a, b, t in spans]))
 
 
@@ -156,23 +156,143 @@ def test_real_model_constructor_isolated_vad_and_official_aligner(monkeypatch, t
 
 
 @pytest.mark.parametrize("speech", [False, True])
-def test_offline_pass_keeps_whole_audio_and_silence_guard(monkeypatch, speech):
+def test_offline_pass_preserves_vad_sample_offsets_and_silence_guard(monkeypatch, speech):
     calls = []
     monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(
         from_numpy=lambda x: x, cuda=SimpleNamespace(synchronize=lambda: None)))
     engine = service.OfflineEngine.__new__(service.OfflineEngine)
     engine.vad = object()
-    engine.speech_timestamps = lambda *_args, **_kwargs: [{"start": 1, "end": 9000}] if speech else []
+    engine.speech_timestamps = lambda *_args, **_kwargs: [{"start": 16000, "end": 32000}] if speech else []
     engine.model = SimpleNamespace(transcribe=lambda **kwargs: calls.append(kwargs) or [alignment()])
     result = engine.transcribe(wav(240), 240, "阿梓、小担", "Chinese")
     if speech:
         assert len(calls) == 1
-        assert len(calls[0]["audio"][0]) == 240 * 16000
+        assert len(calls[0]["audio"][0]) == 16000
         assert calls[0]["return_time_stamps"] is True
         assert calls[0]["context"] == "阿梓、小担"
         assert result["text"] == "你好。" and len(result["words"]) == 2
+        assert result["words"][0]["start"] == pytest.approx(1.1)
+        assert result["speech_intervals"] == [[1, 2]]
+        assert result["language"] == "Chinese"
     else:
-        assert calls == [] and result == {"text": "", "words": [], "speech": False}
+        assert calls == [] and result["text"] == "" and result["words"] == []
+        assert result["speech"] is False and result["language"] == "unknown"
+        assert result["language_segments"] == result["speech_intervals"] == []
+    assert result["language_policy"] == "fixed" and result["requested_language"] == "Chinese"
+    assert result["source_attribution"] == "unknown" and result["source_separation"] is False
+
+
+def test_auto_language_regions_keep_detected_language_and_exact_audio_clock(monkeypatch):
+    import numpy as np
+    calls, vad_calls = [], []
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(
+        from_numpy=lambda x: x, cuda=SimpleNamespace(synchronize=lambda: None)))
+    engine = service.OfflineEngine.__new__(service.OfflineEngine)
+    engine.vad = object()
+
+    def vad(*_args, **kwargs):
+        vad_calls.append(kwargs)
+        return [{"start": 16000, "end": 32000}, {"start": 48000, "end": 64000}]
+
+    engine.speech_timestamps = vad
+    values = [alignment(), alignment(text="はい。", spans=((.2, .8, "はい"),))]
+    values[0].language, values[1].language = "Chinese", "Japanese"
+
+    def transcribe(**kwargs):
+        calls.append(kwargs)
+        return [values[len(calls) - 1]]
+
+    engine.model = SimpleNamespace(transcribe=transcribe)
+    # Different sample values make a wrong slice/offset observable.
+    output = io.BytesIO()
+    with wave.open(output, "wb") as writer:
+        writer.setnchannels(1); writer.setsampwidth(2); writer.setframerate(16000)
+        writer.writeframes(np.arange(5 * 16000, dtype=np.int16).tobytes())
+    result = engine.transcribe(output.getvalue(), 5, "主播：测试", "auto")
+    assert [call["language"] for call in calls] == [None, None]
+    assert all(call["return_time_stamps"] is True for call in calls)
+    assert calls[1]["audio"][0][0] == pytest.approx(np.array(48000).astype(np.int16) / 32768)
+    assert result["language"] == "mixed" and result["language_policy"] == "auto"
+    assert result["requested_language"] == "auto"
+    assert result["language_segments"] == [
+        {"start": 1, "end": 2, "language": "Chinese", "text": "你好。"},
+        {"start": 3, "end": 4, "language": "Japanese", "text": "はい。"}]
+    assert result["words"][-1] == {"start": 3.2, "end": 3.8, "text": "はい", "language": "Japanese"}
+    assert result["speech_intervals"] == [[1, 2], [3, 4]]
+    assert vad_calls[0]["max_speech_duration_s"] == 12
+
+
+@pytest.mark.parametrize("detected", ["Thai", "", None, "Invented"])
+def test_unsupported_or_unknown_detected_language_cannot_fall_back_to_chinese(monkeypatch, detected):
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(
+        from_numpy=lambda x: x, cuda=SimpleNamespace(synchronize=lambda: None)))
+    engine = service.OfflineEngine.__new__(service.OfflineEngine)
+    engine.vad = object()
+    engine.speech_timestamps = lambda *_args, **_kwargs: [{"start": 0, "end": 16000}]
+    result = alignment()
+    result.language = detected
+    engine.model = SimpleNamespace(transcribe=lambda **_: [result])
+    with pytest.raises(service.UnsupportedAlignmentLanguage, match="offline_alignment_language_unsupported"):
+        engine.transcribe(wav(), 1, "", "auto")
+
+
+@pytest.mark.parametrize("regions", [
+    [{"start": -1, "end": 4000}], [{"start": 0, "end": 16001}],
+    [{"start": 5000, "end": 4000}],
+    [{"start": 0, "end": 8000}, {"start": 7000, "end": 12000}],
+])
+def test_invalid_speech_regions_never_get_silently_retimed(monkeypatch, regions):
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(from_numpy=lambda x: x))
+    engine = service.OfflineEngine.__new__(service.OfflineEngine)
+    engine.vad = object()
+    engine.speech_timestamps = lambda *_args, **_kwargs: regions
+    engine.model = SimpleNamespace(transcribe=lambda **_: pytest.fail("Invalid audio was sent to ASR"))
+    with pytest.raises(ValueError, match="Invalid speech regions"):
+        engine.transcribe(wav(), 1, "", None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("requested, expected, policy", [
+    (None, None, "auto"), ("auto", None, "auto"), (" AUTO ", None, "auto"),
+    ("Chinese", "Chinese", "fixed"), ("japanese", "Japanese", "fixed"),
+    ("English", "English", "fixed"),
+])
+async def test_offline_language_policy_is_auto_by_default_and_explicit_is_supported(setup, requested, expected, policy):
+    body = payload()
+    if requested is None:
+        body.pop("language")
+    else:
+        body["language"] = requested
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=setup.app()), base_url="http://test") as client:
+        response = await client.post("/transcribe_clip", headers=AUTH, json=body)
+        assert response.status_code == 200, response.text
+        health = (await client.get("/health", headers=AUTH)).json()
+    assert setup.calls[-1][-1] == expected
+    assert response.json()["language_policy"] == policy
+    assert response.json()["requested_language"] == (expected or "auto")
+    assert health["online_language_policy"] == health["offline_language_policy"] == "auto"
+    assert health["language_policy_version"] == 1
+    assert health["offline_service_version"] == 2
+    assert "Japanese" in health["alignment_supported_languages"]
+    assert "Thai" not in health["alignment_supported_languages"]
+
+
+@pytest.mark.asyncio
+async def test_unsupported_alignment_language_has_explicit_safe_error(setup):
+    class Unsupported:
+        def __init__(self, *_):
+            pass
+
+        def transcribe(self, *_):
+            raise service.UnsupportedAlignmentLanguage("private values must not be returned")
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=setup.app(Unsupported)), base_url="http://test") as client:
+        response = await client.post("/transcribe_clip", headers=AUTH, json=payload())
+        assert response.status_code == 422
+        assert response.json() == {"detail": "offline_alignment_language_unsupported"}
+        health = (await client.get("/health", headers=AUTH)).json()
+        assert health["offline_error"] == "offline_alignment_language_unsupported"
+        assert not health["offline_busy"]
 
 
 @pytest.mark.asyncio

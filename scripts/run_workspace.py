@@ -98,15 +98,16 @@ def service_plan(config, python=sys.executable):
         return result
     base = _loopback_url(config["clip_host"], config["clip_port"])
     data = str(config["clip_data"])
+    worker_prefix = (python, "-B", "scripts/with_runtime_storage.py", "--data-dir", data, "--")
     result.extend([
         Service("clipping", (python, "-m", "clipper"), module, base + "/api/health"),
-        Service("clip-library", (python, "-u", "scripts/run_local_library.py", "run", "--base-url", base,
+        Service("clip-library", worker_prefix + (python, "-u", "scripts/run_local_library.py", "run", "--base-url", base,
                 "--data-dir", data), module),
-        Service("recording-retention", (python, "-u", "scripts/run_recording_retention.py", "run",
+        Service("recording-retention", worker_prefix + (python, "-u", "scripts/run_recording_retention.py", "run",
                 "--base-url", base, "--data-dir", data), module),
     ])
     if config["patrol"]:
-        result.append(Service("clipping-patrol", (python, "-u", "scripts/run_following_patrol.py", "run",
+        result.append(Service("clipping-patrol", worker_prefix + (python, "-u", "scripts/run_following_patrol.py", "run",
                       "--base-url", base, "--run-dir", str(config["clip_data"] / "following-patrol"),
                       "--dwell-min", "2700", "--dwell-max", "3720", "--minimum-score", "88"), module))
     return result

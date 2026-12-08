@@ -1,17 +1,21 @@
 """Deterministic, evidence-backed video, cover and subtitle export."""
 import asyncio
 from contextlib import suppress
+import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import re
 import shutil
 import time
+import uuid
 import zipfile
 
 from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageEnhance
 
 DEFAULT_RESOLUTION = 1080
+CLEAN_MASTER_CRF = 16
 
 STYLES = [
     {"id": "reaction", "name": "精彩瞬间", "description": "保留起因与结果 · 按需强调关键信息", "color": "#70eed1"},
@@ -250,6 +254,63 @@ def publication_evidence_snapshot(events, anchor):
             and anchor["start"] <= event["start"] <= event["end"] <= anchor["end"]]
 
 
+async def audio_packet_hash(settings, path):
+    """Compare the actual AAC packets without decoding or retaining extra audio."""
+    value = await command([settings.ffmpeg, "-hide_banner", "-loglevel", "error", "-i", path,
+                           "-map", "0:a:0", "-c:a", "copy", "-f", "hash", "-hash", "sha256", "-"],
+                          timeout=120)
+    match = re.fullmatch(rb"SHA256=([a-f0-9]{64})\s*", value.strip(), flags=re.I)
+    if not match:
+        raise RuntimeError("切片母版音轨校验失败")
+    return match[1].decode().lower()
+
+
+def commit_clean_master(staged, folder, anchor, source_info, master_info, final_info, audio_sha256):
+    """Publish a fully validated clip-sized master, then its hash-bound receipt.
+
+    A receipt is the commit marker and must match the file's digest. A crash
+    between the two renames can leave an unregistered *complete* MP4, never a
+    partially encoded clean.mp4. The next render can safely replace it.
+    """
+    digest = hashlib.sha256()
+    with staged.open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+        os.fsync(source.fileno())
+    receipt = {
+        "version": 1, "status": "complete", "file": "clean.mp4",
+        "sha256": digest.hexdigest(), "size_bytes": staged.stat().st_size,
+        "source_session_id": anchor["session_id"], "source_clock": "session_relative_seconds",
+        "source_range": {"start": anchor["start"], "end": anchor["end"]},
+        "media_clock": {"start": 0, "session_offset": anchor["start"], "duration": master_info["duration"]},
+        "source_dimensions": {"width": source_info["width"], "height": source_info["height"]},
+        "stored_dimensions": {"width": master_info["width"], "height": master_info["height"]},
+        "audio": master_info["audio"], "audio_packet_sha256": audio_sha256,
+        "final_duration": final_info["duration"],
+        "encoding": {"video": "h264", "crf": CLEAN_MASTER_CRF, "frame_rate": 30,
+                     "audio": "aac" if master_info["audio"] else None,
+                     "geometry": "source_pixels_with_even_padding_only"},
+        # Live overlays already present in the source remain part of the image.
+        "added_subtitles": False, "added_focus_effects": False, "created_at": time.time(),
+    }
+    pending = folder / (".clean-master-" + uuid.uuid4().hex + ".json")
+    try:
+        with pending.open("w", encoding="utf-8") as output:
+            json.dump(receipt, output, ensure_ascii=False, indent=2, allow_nan=False)
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(staged, folder / "clean.mp4")
+        os.replace(pending, folder / "clean-master.json")
+        descriptor = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+    finally:
+        pending.unlink(missing_ok=True)
+    return receipt
+
+
 class Renderer:
     def __init__(self, settings, store):
         self.settings, self.store = settings, store
@@ -262,6 +323,7 @@ class Renderer:
             anchor = job["anchor"]
             folder = self.settings.data_dir / "exports" / job_id
             folder.mkdir(parents=True, exist_ok=True)
+            staged_master = folder / (".clean-" + uuid.uuid4().hex + ".mp4")
             try:
                 self.store.update_job(job_id, status="rendering", progress=5, error=None)
                 segments = self.store.segments(anchor["session_id"], anchor["start"], anchor["end"])
@@ -300,7 +362,7 @@ class Renderer:
                 duration = anchor["end"] - anchor["start"]
                 info = await probe(self.settings, segments[0]["path"])
                 base = [self.settings.ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
-                        "-f", "concat", "-safe", "0", "-i", folder / "input.ffconcat"]
+                        "-threads", "2", "-f", "concat", "-safe", "0", "-i", folder / "input.ffconcat"]
                 from .subtitle_review import review_subtitles
                 source = self.store.session(anchor["session_id"])
                 scoped = self.settings.for_session(source)
@@ -341,9 +403,13 @@ class Renderer:
                         await asyncio.to_thread(shutil.copyfile, folder / "frame.jpg", folder / "cover.jpg")
                     else:
                         await asyncio.to_thread(make_cover, self.settings, folder / "frame.jpg", folder / "cover.jpg", anchor, vertical)
-                # Geometry preserves the whole source for portrait exports.
+                # Decode and trim only once. The clean branch keeps source
+                # pixels before our captions, focus effects or output scaling;
+                # final encoding does not cascade through another lossy encode.
                 filters = [f"[0:v]trim=start={offset:.6f}:duration={duration:.6f},setpts=PTS-STARTPTS,"
-                           f"scale={w}:{h}:force_original_aspect_ratio=decrease,"
+                           "split=2[clean_input][render_input]",
+                           "[clean_input]pad=ceil(iw/2)*2:ceil(ih/2)*2:0:0,format=yuv420p[clean_video]",
+                           f"[render_input]scale={w}:{h}:force_original_aspect_ratio=decrease,"
                            f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=0x11111b,setsar=1[base]"]
                 label = "base"
                 region = validate_region(options.get("focus_region") or anchor.get("focus_region"))
@@ -370,14 +436,22 @@ class Renderer:
                 if not local_font.exists():
                     local_font.symlink_to(Path(self.settings.font).resolve())
                 filters.append(f"[{label}]ass=filename=subtitles.ass:fontsdir=fonts,format=yuv420p[out]")
+                if info["audio"]:
+                    filters.append(f"[0:a:0]atrim=start={offset:.6f}:duration={duration:.6f},"
+                                   "asetpts=PTS-STARTPTS,asplit=2[final_audio][clean_audio]")
                 (folder / "filter.txt").write_text(";\n".join(filters))
                 args = [str(x) for x in base] + ["-filter_complex_script", "filter.txt", "-map", "[out]"]
                 if info["audio"]:
-                    args += ["-af", f"atrim=start={offset:.6f}:duration={duration:.6f},asetpts=PTS-STARTPTS",
-                             "-map", "0:a:0", "-c:a", "aac", "-b:a", "160k"]
+                    args += ["-map", "[final_audio]", "-c:a", "aac", "-b:a", "160k"]
                 args += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-threads", "2",
                          "-filter_complex_threads", "1", "-r", "30", "-t", f"{duration:.6f}",
                          "-movflags", "+faststart", "clip.mp4"]
+                args += ["-map", "[clean_video]"]
+                if info["audio"]:
+                    args += ["-map", "[clean_audio]", "-c:a", "aac", "-b:a", "160k"]
+                args += ["-c:v", "libx264", "-preset", "veryfast", "-crf", str(CLEAN_MASTER_CRF),
+                         "-threads", "2", "-r", "30", "-t", f"{duration:.6f}",
+                         "-movflags", "+faststart", staged_master.name]
                 proc = await asyncio.create_subprocess_exec(*args, cwd=folder,
                     stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
                 try:
@@ -400,6 +474,29 @@ class Renderer:
                 result = await probe(self.settings, folder / "clip.mp4")
                 if abs(result["duration"]-duration) > max(1, duration*.015):
                     raise RuntimeError("成片时长验证未通过，请检查源录像时间轴")
+                master_info = await probe(self.settings, staged_master)
+                if (abs(master_info["duration"] - duration) > .15
+                        or abs(master_info["duration"] - result["duration"]) > .05
+                        or master_info["audio"] != result["audio"]
+                        or master_info["audio"] != info["audio"]
+                        or master_info["width"] != math.ceil(info["width"] / 2) * 2
+                        or master_info["height"] != math.ceil(info["height"] / 2) * 2):
+                    raise RuntimeError("切片母版时间轴或媒体轨校验失败")
+                audio_sha256 = None
+                if info["audio"]:
+                    audio_sha256 = await audio_packet_hash(self.settings, staged_master)
+                    if audio_sha256 != await audio_packet_hash(self.settings, folder / "clip.mp4"):
+                        raise RuntimeError("切片母版与成片音轨不一致")
+                commit_task = asyncio.create_task(asyncio.to_thread(commit_clean_master, staged_master, folder,
+                    anchor, info, master_info, result, audio_sha256))
+                try:
+                    clean_master = await asyncio.shield(commit_task)
+                except asyncio.CancelledError:
+                    # A thread cannot be cancelled midway through its renames.
+                    # Wait for it before cleaning its staged input or failing the job.
+                    with suppress(Exception):
+                        await commit_task
+                    raise
                 source = self.store.session(anchor["session_id"])
                 from .publishing import metadata_for, publication_metadata_evidence
                 publication_job = {**job, "evidence_snapshot": evidence_snapshot}
@@ -413,6 +510,7 @@ class Renderer:
                             "evidence_snapshot": evidence_snapshot,
                             "subtitles": spoken, "emphasized_chat": chats,
                             "chat_focus": focus_report,
+                            "clean_master": clean_master,
                             "subtitle_review": subtitle_report,
                             "omitted_boundary_caption_chunks":0 if subtitle_report["applied"] else omitted,
                             "original_boundary_caption_chunks":omitted, "warning":warning,
@@ -446,6 +544,7 @@ class Renderer:
                                       publication_metadata=publication_metadata,
                                       publication_metadata_evidence=publication_evidence,
                                       chat_focus=focus_report,
+                                      clean_master=clean_master,
                                       subtitle_review=subtitle_summary,
                                       video_url=f"/api/exports/{job_id}/clip.mp4",
                                       cover_url=f"/api/exports/{job_id}/cover.jpg" if options.get("cover",True) else None,
@@ -457,3 +556,5 @@ class Renderer:
                 raise
             except Exception as exc:
                 self.store.update_job(job_id, status="failed", error=str(exc)[:1800])
+            finally:
+                staged_master.unlink(missing_ok=True)

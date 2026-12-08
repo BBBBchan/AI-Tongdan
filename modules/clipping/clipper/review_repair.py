@@ -21,6 +21,12 @@ REPAIRABLE_REASONS = frozenset({
 MAX_REVIEW_BYTES = 256 * 1024
 MAX_SUBTITLE_BYTES = 8 * 1024 * 1024
 MAX_CAPTIONS = 10000
+EDITORIAL_POLICY_REASONS = frozenset({
+    "editorial_review_requires_changes", "editorial_evidence_invalid",
+    "editorial_material_subtitle_error", "editorial_subtitle_assessment_invalid",
+    "editorial_response_invalid", "editorial_review_truncated", "editorial_content_focus_invalid",
+    "editorial_language_claim_invalid", "editorial_language_claim_unconfirmed",
+})
 
 
 def _version(value):
@@ -53,12 +59,14 @@ def _number(value):
     return type(value) in (int, float) and math.isfinite(value)
 
 
-def bounded_validation_retry(data_dir, job, validation_version, quote_checker, numeric_checker) -> bool:
+def bounded_validation_retry(data_dir, job, validation_version, quote_checker, numeric_checker,
+                             *, quote_repair=None) -> bool:
     """Whether an old held candidate warrants a *new complete* editorial review.
 
     Only known validation failures from an older validator version qualify.
-    Both current local checkers must accept the saved candidate. Missing or
-    malformed evidence fails closed. Checkers use the validation convention:
+    Both current local checkers must accept the saved candidate, optionally
+    after completing provably omitted cue numbers without changing its quote.
+    Missing or malformed evidence fails closed. Checkers use the validation convention:
     return None/True on success, raise an exception or return False on failure.
     The caller owns the retry bound and must stamp the current version on every
     full re-review attempt, including failed attempts.
@@ -117,13 +125,82 @@ def bounded_validation_retry(data_dir, job, validation_version, quote_checker, n
             captions.append({"id": index, "start": start, "end": end, "text": text})
         if any(i < 0 or i >= len(captions) for i in ids):
             return False
+        try:
+            quoted = quote_checker(ids, quote, captions) is not False
+        except ValueError:
+            quoted = False
+        if not quoted:
+            if quote_repair is None:
+                return False
+            diagnosis = quote_repair(ids, quote, captions, quote_checker)
+            if diagnosis.get("status") != "repairable":
+                return False
+            # Admission only: retain the original files/decision and let the
+            # new complete review choose its own evidence and check all rules.
+            ids = diagnosis["caption_ids"]
+            if quote_checker(ids, quote, captions) is False:
+                return False
         cited_text = "\n".join(captions[i]["text"] for i in ids)
-        if quote_checker(ids, quote, captions) is False:
-            return False
         if numeric_checker(title + "\n" + cover, cited_text) is False:
             return False
         return True
     except Exception:
         # This is an optional recovery path: malformed files, checker errors or
         # unavailable filesystem features must never authorize a retry.
+        return False
+
+
+def editorial_policy_retry(data_dir, job, policy_version) -> bool:
+    """Admit one full review under a newer editorial policy.
+
+    A previous content rejection is not an approval or proof of a minor error.
+    The new editor must classify the actual issue and all ordinary publication
+    checks still run. Stamping the policy on every attempt bounds retries even
+    when a model or network request fails.
+    """
+    try:
+        if (not isinstance(job, dict) or job.get("status") != "complete"
+                or job.get("superseded_by") or _version(policy_version) is None):
+            return False
+        jid = job.get("id")
+        if not isinstance(jid, str) or not re.fullmatch(r"[a-f0-9]{16}", jid):
+            return False
+        current = job.get("live_publication_review")
+        if not isinstance(current, dict) or current.get("status") != "held":
+            return False
+        reason = current.get("reason")
+        old_version = _version(current.get("editorial_policy_version", 1))
+        if (reason not in EDITORIAL_POLICY_REASONS or old_version is None
+                or old_version >= policy_version):
+            return False
+        history = job.get("live_publication_review_history", [])
+        if not isinstance(history, list):
+            return False
+        if any(isinstance(row, dict) and
+               (_version(row.get("editorial_policy_version")) or 0) >= policy_version
+               for row in history):
+            return False
+
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        with ExitStack() as stack:
+            parent_fd = os.open(Path(data_dir), flags)
+            stack.callback(os.close, parent_fd)
+            for component in ("exports", jid):
+                parent_fd = os.open(component, flags, dir_fd=parent_fd)
+                stack.callback(os.close, parent_fd)
+            report = _read_object(parent_fd, "publication-review.json", MAX_REVIEW_BYTES)
+            subtitles = _read_object(parent_fd, "subtitle-review.json", MAX_SUBTITLE_BYTES)
+        report_version = _version(report.get("editorial_policy_version", 1))
+        if (report.get("status") != "held" or report.get("reason") != reason
+                or report_version is None or report_version >= policy_version):
+            return False
+        # Never convert an incomplete/failed transcription into a minor typo.
+        # This import is deferred because the controller calls this helper.
+        from .live_publishing import check_subtitle_integrity
+        duration = subtitles.get("duration")
+        if not _number(duration) or duration <= 0:
+            return False
+        check_subtitle_integrity(subtitles, duration)
+        return True
+    except Exception:
         return False

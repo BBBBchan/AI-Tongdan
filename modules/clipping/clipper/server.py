@@ -4,17 +4,20 @@ import json
 import math
 from pathlib import Path
 import re
+import subprocess
+import sys
 import time
 from typing import Literal
 from urllib.parse import urlparse
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from .config import ROOT, Settings, session_model_profile
 from .store import Store, uid
+from .workbench_queries import WorkbenchQueries
 from .render import DEFAULT_RESOLUTION, Renderer, STYLES, probe, validate_region
 from .offline import prepare_file, read_event_file, parse_events, make_preview
 from .publishing import PublicationManager, metadata_for
@@ -102,6 +105,8 @@ class PublicationRequest(BaseModel):
     source: str = Field(default="", max_length=200)
     expected_media: ExpectedPublicationMedia | None = None
     expected_account_uid: int | None = Field(default=None, gt=0)
+    schedule_permit: str | None = Field(default=None, min_length=40, max_length=100,
+                                        pattern=r'^[A-Za-z0-9_-]+$')
 
 
 class SessionSettings(BaseModel):
@@ -148,6 +153,50 @@ def create_app(settings=None):
 
     @asynccontextmanager
     async def lifespan(app):
+        # Explicit opt-in only. The worker owns its own flock and survives an
+        # API restart; duplicate startup processes cannot perform a second post.
+        try:
+            schedule_state = publisher.schedule.snapshot()
+        except ValueError:
+            # Invalid control data blocks publishing, not recording or preview.
+            schedule_state = {'enabled': True, 'config': {'autostart_worker': False}}
+        if (schedule_state.get('enabled') is True
+                and (schedule_state.get('config') or {}).get('autostart_worker') is True):
+            worker = Path(__file__).resolve().parents[1] / 'scripts/run_scheduled_publications.py'
+            folder = settings.data_dir / 'scheduled-publications'
+            folder.mkdir(parents=True, exist_ok=True)
+            try:
+                with (folder / 'worker.log').open('ab') as log:
+                    subprocess.Popen([sys.executable, '-u', str(worker), '--data-dir', str(settings.data_dir),
+                        '--base-url', 'http://127.0.0.1:6880', '--account-uid', str(schedule_state['account_uid'])],
+                        cwd=worker.parent.parent, stdin=subprocess.DEVNULL,
+                        stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+            except OSError:
+                (folder/'autostart-error.json').write_text(json.dumps({'error':'worker_autostart_failed',
+                    'checked_at':time.time()}))
+        # Visibility cleanup has its own opt-in policy, lock and action ledger;
+        # it neither submits videos nor consumes the publication quota.
+        retirement_folder = settings.data_dir / 'publication-retirement'
+        try:
+            retirement_policy = json.loads((retirement_folder/'policy.json').read_text())
+        except (OSError, ValueError):
+            retirement_policy = {}
+        if (isinstance(retirement_policy, dict) and type(retirement_policy.get('version')) is int
+                and retirement_policy.get('version') == 1
+                and retirement_policy.get('enabled') is True
+                and retirement_policy.get('autostart_worker') is True
+                and re.fullmatch(r'[1-9][0-9]*', str(retirement_policy.get('account_uid', '')))):
+            worker = Path(__file__).resolve().parents[1] / 'scripts/run_publication_retirement.py'
+            retirement_folder.mkdir(parents=True, exist_ok=True)
+            try:
+                with (retirement_folder/'worker.log').open('ab') as log:
+                    subprocess.Popen([sys.executable, '-u', str(worker), '--data-dir', str(settings.data_dir),
+                        '--base-url', 'http://127.0.0.1:6880'], cwd=worker.parent.parent,
+                        stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                        start_new_session=True)
+            except OSError:
+                (retirement_folder/'autostart-error.json').write_text(json.dumps({
+                    'error': 'retirement_worker_autostart_failed', 'checked_at': time.time()}))
         async def refresh_publications():
             while True:
                 await asyncio.sleep(45)
@@ -217,7 +266,16 @@ def create_app(settings=None):
             raise HTTPException(422, "进出点需位于已保存素材内，切片最长 10 分钟")
 
     def health():
+        from .subtitle_review import REVIEW_VERSION
+        from .live_publishing import VALIDATION_VERSION
+        from .editorial_policy import EDITORIAL_POLICY_VERSION
         return {"ffmpeg": bool(settings.ffmpeg and Path(settings.ffmpeg).is_file()),
+                "subtitle_review_version": REVIEW_VERSION,
+                "live_validation_version": VALIDATION_VERSION,
+                "editorial_policy_version": EDITORIAL_POLICY_VERSION,
+                "subtitle_language_policy": "auto",
+                "audio_reconciliation_version": 1,
+                "clean_master_version": 1,
                 "recording_retention_version": 1,
                 "model_configured": bool(settings.model_config().get("base_url")),
                 "audio_configured": bool(settings.audio_config().get("base_url")),
@@ -236,6 +294,41 @@ def create_app(settings=None):
                     "version", "enabled", "account_uid", "activated_at", "eligible_after", "waiting_reason")},
                 "collections": collections.snapshot(),
                 "health":health(), "styles":STYLES, "references":REFERENCES}
+
+    workbench_queries = WorkbenchQueries(settings.data_dir)
+
+    @app.get("/api/workbench/state")
+    async def workbench_state(limit: int = Query(20, ge=1, le=100),
+                              offset: int = Query(0, ge=0), q: str = Query("", max_length=200),
+                              live_only: bool = False):
+        result = await asyncio.to_thread(workbench_queries.overview, limit, offset, q, live_only)
+        policy = publication_policy(settings)
+        result.update(health=health(), styles=STYLES, references=REFERENCES,
+                      live_publication_policy={key: policy.get(key) for key in (
+                          "version", "enabled", "account_uid", "activated_at", "eligible_after", "waiting_reason")})
+        return result
+
+    @app.get("/api/workbench/sessions/{sid}")
+    async def workbench_detail(sid: str, include_playback: bool = True):
+        result = await asyncio.to_thread(workbench_queries.detail, sid, include_playback)
+        if result is None:
+            raise HTTPException(404, "素材不存在")
+        return result
+
+    @app.get("/api/workbench/sessions/{sid}/events")
+    async def workbench_events(sid: str, start: float = Query(0, ge=0, allow_inf_nan=False),
+                               end: float = Query(600, ge=0, allow_inf_nan=False),
+                               limit: int = Query(80, ge=1, le=200), offset: int = Query(0, ge=0),
+                               selected_ids: str = Query("", max_length=100)):
+        if end < start:
+            raise HTTPException(422, "结束时间不能早于开始时间")
+        selected = [item for item in selected_ids.split(",") if item]
+        if len(selected) > 4 or any(not re.fullmatch(r"[a-f0-9]{16}", item) for item in selected):
+            raise HTTPException(422, "最多选择四条有效弹幕")
+        result = await asyncio.to_thread(workbench_queries.events, sid, start, end, limit, offset, selected)
+        if result is None:
+            raise HTTPException(404, "素材不存在")
+        return result
 
     @app.get("/api/sessions/{sid}")
     async def detail(sid):
@@ -661,6 +754,14 @@ def create_app(settings=None):
         except Exception:
             raise HTTPException(502,"B站分区列表暂时不可用")
 
+    @app.get('/api/publishing/schedule')
+    async def publishing_schedule():
+        try:
+            return publisher.schedule.safe_summary()
+        except ValueError:
+            return JSONResponse(status_code=503, content={'enabled': True, 'phase': 'control_error',
+                'error': 'publication_schedule_unreadable', 'next_due_at': None})
+
     @app.get("/api/jobs/{jid}/publication-preview")
     async def publication_preview(jid):
         j=store.job(jid)
@@ -681,9 +782,12 @@ def create_app(settings=None):
             values = payload.model_dump()
             expected_media = values.pop("expected_media")
             expected_account_uid = values.pop("expected_account_uid")
+            schedule_permit = values.pop('schedule_permit')
             metadata=await publisher.validate(values)
-            p=publisher.enqueue(j,metadata,expected_media=expected_media,
-                                expected_account_uid=expected_account_uid)
+            binding = {'expected_media': expected_media, 'expected_account_uid': expected_account_uid}
+            if schedule_permit is not None:
+                binding['schedule_permit'] = schedule_permit
+            p=publisher.enqueue(j,metadata,**binding)
         except (ValueError,PublishError) as exc:
             raise HTTPException(422,str(exc))
         tracked(publisher.run(p["id"]),"publish:"+p["id"])
@@ -693,6 +797,25 @@ def create_app(settings=None):
     @app.get("/api/publications")
     async def publications():
         return {"publications":store.publications()}
+
+    @app.get('/api/publishing/retirement')
+    async def retirement_status():
+        folder = settings.data_dir / 'publication-retirement'
+        def selected(filename, keys):
+            try:
+                value = json.loads((folder/filename).read_text())
+            except (OSError, ValueError):
+                return None
+            if not isinstance(value, dict):
+                return None
+            return {key: value[key] for key in keys if key in value}
+        policy = selected('policy.json', ('version', 'enabled', 'account_uid', 'age_seconds',
+            'views_below', 'comments_equal', 'poll_seconds', 'autostart_worker'))
+        status = selected('status.json', ('pid', 'status', 'phase', 'updated_at', 'summary',
+            'next_scan_at', 'last_scan_started_at', 'last_scan_completed_at',
+            'scanned', 'eligible', 'hidden', 'skipped', 'uncertain', 'failed',
+            'reconciled', 'local_synced', 'cursor', 'checked_at', 'finished_at', 'dry_run'))
+        return {'configured': policy is not None, 'policy': policy, 'status': status}
 
     @app.post("/api/publications/{pid}/refresh")
     async def refresh_publication(pid):

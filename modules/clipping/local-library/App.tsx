@@ -72,7 +72,7 @@ function ReviewBadge({ clip }: { clip: Clip }) {
 function Cover({ clip }: { clip: Clip }) {
   const [failed, setFailed] = useState(false);
   return assetUrl(clip, "cover.jpg") && !failed ? (
-    <img src={assetUrl(clip, "cover.jpg")} alt="" loading="lazy" onError={() => setFailed(true)} />
+    <img src={assetUrl(clip, "cover.jpg")} alt="" loading="lazy" decoding="async" onError={() => setFailed(true)} />
   ) : <div className="cover-fallback"><Film size={30} strokeWidth={1.4} /><span>封面暂不可用</span></div>;
 }
 
@@ -138,6 +138,8 @@ export default function Home() {
   const [streamer, setStreamer] = useState("all");
   const [tab, setTab] = useState("all");
   const [sort, setSort] = useState("newest");
+  const [page, setPage] = useState(0);
+  const pageSize = 24;
   const [selected, setSelected] = useState<Clip | null>(null);
   const [previewId, setPreviewId] = useState<string | null>(null);
   const [autoPlay, setAutoPlay] = useState(false);
@@ -208,8 +210,9 @@ export default function Home() {
   }, []);
   useEffect(() => {
     if (previewId === null || selected || !clips.length) return;
-    const clip = previewId ? clips.find((item) => item.id === previewId) : clips[0];
-    if (clip) setSelected(clip);
+    if (!previewId) return;
+    const clip = clips.find((item) => item.id === previewId);
+    if (clip) { setSelected(clip); setPage(Math.floor(clips.indexOf(clip) / pageSize)); }
   }, [clips, previewId, selected]);
   const missingPreview = !loading && !error && Boolean(previewId) && !selected && !clips.some((clip) => clip.id === previewId);
   const selectPreview = (clip: Clip) => {
@@ -243,6 +246,14 @@ export default function Home() {
     const matches = STATUS_FILTERS.find((item) => item.id === tab)?.matches || (() => true);
     return scopedClips.filter(matches).sort((a, b) => sort === "longest" ? b.duration - a.duration : (Date.parse(b.created_at) || 0) - (Date.parse(a.created_at) || 0));
   }, [scopedClips, tab, sort]);
+  const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
+  const activePage = Math.min(page, totalPages - 1);
+  const pageClips = filtered.slice(activePage * pageSize, (activePage + 1) * pageSize);
+  useEffect(() => { setPage(0); }, [query, streamer, tab, sort]);
+  const changePage = (next: number) => {
+    setPage(Math.max(0, Math.min(totalPages - 1, next)));
+    window.requestAnimationFrame(() => document.getElementById("library-title")?.scrollIntoView({ block: "start" }));
+  };
   const patrolActive = ["running", "recording", "active", "capturing", "monitoring", "watching"].includes(library?.patrol.status ?? "");
   const patrolTitle = patrolActive ? "小担正在巡航" : library?.patrol.status === "stopped" ? "巡航已暂停" : library ? "巡航状态待更新" : "正在连接切片库";
   const disconnected = !online || Boolean(error);
@@ -268,8 +279,8 @@ export default function Home() {
           <div className="library-heading"><div><h2 id="library-title">切片库 <span>{loading ? "—" : clips.length}</span></h2><p>每一个瞬间，都有点意思。</p></div><div className="last-sync"><Clock3 size={13} /><span>{library?.generated_at ? `最近同步 ${dateText(library.generated_at)}` : "等待首次同步"}</span><button className={`icon-button refresh-button ${refreshing ? "spinning" : ""}`} aria-label="刷新切片库" title="刷新切片库" disabled={refreshing} onClick={() => void refresh()}><RefreshCw size={15} /></button></div></div>
           <div className="library-toolbar"><div className="status-tabs" aria-label="按稿件状态筛选">{statusFilters.map((item) => <button type="button" key={item.id} data-status-filter={item.id} className={`${tab === item.id ? "selected" : ""} ${item.id === "blocked" ? "blocked-filter" : ""}`} onClick={() => setTab(item.id)} aria-pressed={tab === item.id}>{item.label}<span>{item.count}</span></button>)}</div><div className="search-sort"><label className="search-field"><Search size={17} /><input aria-label="搜索标题或来源" placeholder="搜索标题、来源…" value={query} onChange={(event) => setQuery(event.target.value)} />{query && <button aria-label="清空搜索" onClick={() => setQuery("")}><X size={14} /></button>}</label><label className="sort-field"><span className="sr-only">切片排序</span><select value={sort} onChange={(event) => setSort(event.target.value)}><option value="newest">最新生成</option><option value="longest">时长优先</option></select><ChevronDown size={14} /></label></div></div>
           {streamers.length > 0 && <div className="streamer-filters"><span className="filter-caption">来源</span><button aria-pressed={streamer === "all"} className={streamer === "all" ? "selected" : ""} onClick={() => setStreamer("all")}>全部来源</button>{streamers.map(([key, value], index) => <button key={key} aria-pressed={streamer === key} className={streamer === key ? "selected" : ""} onClick={() => setStreamer(key)}><span className={`streamer-dot hue-${index % 4}`} />{value.name}<span className="streamer-count">{value.count}</span></button>)}</div>}
-          {loading ? <div className="clips-grid" aria-label="正在加载切片" aria-busy="true">{[0, 1, 2].map((index) => <div className="skeleton-card" key={index}><div /><span /><span /><span /></div>)}</div> : filtered.length > 0 ? <div className="clips-grid">{filtered.map((clip) => <article className={`clip-card ${selected?.id === clip.id ? "preview-selected" : ""}`} key={clip.id}><button className="cover-button" onClick={() => selectPreview(clip)} aria-label={`网页预览：${clip.title}`} aria-pressed={selected?.id === clip.id}><Cover clip={clip} /><ReviewBadge clip={clip} /><span className={`status-pill ${statusClass(clip)}`}>{isPublished(clip) ? <Check size={12} /> : <span className="tiny-dot" />}{statusText(clip)}</span><span className="cover-play"><Play size={24} fill="currentColor" /></span><span className="duration">{durationText(clip.duration)}</span></button><div className="card-content"><button className="card-title" onClick={() => selectPreview(clip)}>{clip.title}</button>{clip.status_detail && !isSubmitted(clip) && <p className="card-status-detail">{clip.status_detail}</p>}<div className="card-author"><span className={`avatar hue-${Math.max(0, streamers.findIndex(([key]) => key === streamerKey(clip))) % 4}`}>{clip.streamer.name.slice(0, 1)}</span><span>{clip.streamer.name}</span><span className="streamer-series">切片系列</span></div><div className="card-footer"><time dateTime={clip.created_at}>{dateText(clip.created_at)} 生成</time><button onClick={() => selectPreview(clip)} aria-label={`预览切片：${clip.title}`}>{selected?.id === clip.id ? "正在预览" : "网页预览"} <Play size={14} /></button></div></div></article>)}</div> : <div className="empty-state"><span className="empty-icon">{error && !library ? <WifiOff size={32} /> : clips.length ? <Search size={32} /> : <Clapperboard size={32} />}</span><h3>{error && !library ? "暂时没能连接上" : clips.length ? "没有找到这段精彩" : "好戏正在路上"}</h3><p>{error && !library ? "稍后会自动重试，也可以现在刷新。" : clips.length ? "换个关键词，或看看其他主播的切片。" : "小担产生新的切片后，会自动收进这里。"}</p>{clips.length > 0 ? <button className="primary-button" onClick={resetFilters}>查看全部切片</button> : error ? <button className="primary-button" disabled={refreshing} onClick={() => void refresh()}>{refreshing ? <LoaderCircle className="spin" size={16} /> : <RefreshCw size={16} />}重新加载</button> : <span className="waiting-label"><span className="sync-dot" /> 等待新切片</span>}</div>}
-          {!loading && filtered.length > 0 && <div className="list-end"><span /><p>已展示 {filtered.length} 条切片 · 下一段精彩，正在发生</p><span /></div>}
+          {loading ? <div className="clips-grid" aria-label="正在加载切片" aria-busy="true">{[0, 1, 2].map((index) => <div className="skeleton-card" key={index}><div /><span /><span /><span /></div>)}</div> : filtered.length > 0 ? <div className="clips-grid">{pageClips.map((clip) => <article className={`clip-card ${selected?.id === clip.id ? "preview-selected" : ""}`} key={clip.id}><button className="cover-button" onClick={() => selectPreview(clip)} aria-label={`网页预览：${clip.title}`} aria-pressed={selected?.id === clip.id}><Cover clip={clip} /><ReviewBadge clip={clip} /><span className={`status-pill ${statusClass(clip)}`}>{isPublished(clip) ? <Check size={12} /> : <span className="tiny-dot" />}{statusText(clip)}</span><span className="cover-play"><Play size={24} fill="currentColor" /></span><span className="duration">{durationText(clip.duration)}</span></button><div className="card-content"><button className="card-title" onClick={() => selectPreview(clip)}>{clip.title}</button>{clip.status_detail && !isSubmitted(clip) && <p className="card-status-detail">{clip.status_detail}</p>}<div className="card-author"><span className={`avatar hue-${Math.max(0, streamers.findIndex(([key]) => key === streamerKey(clip))) % 4}`}>{clip.streamer.name.slice(0, 1)}</span><span>{clip.streamer.name}</span><span className="streamer-series">切片系列</span></div><div className="card-footer"><time dateTime={clip.created_at}>{dateText(clip.created_at)} 生成</time><button onClick={() => selectPreview(clip)} aria-label={`预览切片：${clip.title}`}>{selected?.id === clip.id ? "正在预览" : "网页预览"} <Play size={14} /></button></div></div></article>)}</div> : <div className="empty-state"><span className="empty-icon">{error && !library ? <WifiOff size={32} /> : clips.length ? <Search size={32} /> : <Clapperboard size={32} />}</span><h3>{error && !library ? "暂时没能连接上" : clips.length ? "没有找到这段精彩" : "好戏正在路上"}</h3><p>{error && !library ? "稍后会自动重试，也可以现在刷新。" : clips.length ? "换个关键词，或看看其他主播的切片。" : "小担产生新的切片后，会自动收进这里。"}</p>{clips.length > 0 ? <button className="primary-button" onClick={resetFilters}>查看全部切片</button> : error ? <button className="primary-button" disabled={refreshing} onClick={() => void refresh()}>{refreshing ? <LoaderCircle className="spin" size={16} /> : <RefreshCw size={16} />}重新加载</button> : <span className="waiting-label"><span className="sync-dot" /> 等待新切片</span>}</div>}
+          {!loading && filtered.length > 0 && <nav className="library-pagination" aria-label="切片分页"><button type="button" onClick={() => changePage(activePage - 1)} disabled={activePage === 0}>上一页</button><p>第 {activePage + 1} / {totalPages} 页 · 共 {filtered.length} 条</p><button type="button" onClick={() => changePage(activePage + 1)} disabled={activePage + 1 >= totalPages}>下一页</button></nav>}
         </section>
       </main>
       <footer className="site-footer"><span className="footer-brand"><Clapperboard size={16} /> 小担，认真做一个管人痴。</span><span>时间均为北京时间 <span className="footer-dot">·</span> 新切片自动收录</span></footer>

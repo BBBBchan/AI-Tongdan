@@ -207,7 +207,12 @@ class Detector:
                     code = getattr(getattr(exc, "response", None), "status_code", None)
                     failed.append(f"HTTP {code}" if code else type(exc).__name__)
             pending.extend(self._rules(window_events, events, left, right, source, threshold, session))
-        if not seen_context:
+        # Persisted candidates must get their own tail check. Requiring the
+        # discovery model to nominate an old story again leaves them stranded
+        # once the rolling window moves on.
+        from .candidate_maturity import mature_candidates
+        matured = await mature_candidates(self, session, bound, source, threshold, config) if use_model else []
+        if not seen_context and not matured:
             self.store.update_session(sid, analysis_status="waiting_for_events",
                                       analysis_warning="尚无可用于理解语境的语音转写或画面观察；单独的弹幕热度不会自动切片")
             return []
@@ -217,7 +222,7 @@ class Detector:
                             key=lambda x: (x["method"] == "model", x["score"]), reverse=True)
         previous = self.store.anchors(sid)
         exported = {job["anchor_id"] for job in self.store.jobs(sid)}
-        saved = []
+        saved = list(matured)
         from .titles import anchor_title_fields
         for proposal in (merged if live else sorted(merged, key=lambda x: x["start"])):
             # Count actual writes, not repeated high-score stories from the
@@ -247,6 +252,26 @@ class Detector:
                 if (proposal["method"] != "model" or proposal["start"] > existing["start"] + 1
                         or proposal["end"] < existing["end"] - 1):
                     continue
+                from .candidate_maturity import TAIL_REASON, VERSION as MATURITY_VERSION
+                old_review = existing.get("maturity_review") or {}
+                # Preserve the final stopped-recording nomination path when
+                # no maturity review has run. Its actual available context may
+                # have less than 60 seconds after a naturally closed story.
+                # A prior negative/retry review still requires that review and
+                # cannot be overridden by repeating the discovery proposal.
+                final_nomination = (session.get("status") == "stopped"
+                                    and proposal.get("status") == "ready" and not old_review)
+                if ((existing.get("review_reason") == TAIL_REASON
+                        or old_review.get("version") == MATURITY_VERSION) and not final_nomination):
+                    # Repeating the same nomination cannot override a negative
+                    # tail review or reset its durable retry/approval record.
+                    content_keys = ("start", "end", "quote", "evidence_ids", "focus_event_ids",
+                                    "story_complete")
+                    if all(existing.get(k) == proposal.get(k) for k in content_keys):
+                        continue
+                    if proposal.get("status") == "ready":
+                        proposal.update(status="candidate", review_reason=TAIL_REASON)
+                    proposal["maturity_review"] = None
                 proposal.update(anchor_title_fields(proposal, session))
                 if all(existing.get(key) == value for key, value in proposal.items()):
                     continue

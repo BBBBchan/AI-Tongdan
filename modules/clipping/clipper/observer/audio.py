@@ -241,6 +241,7 @@ class AudioPipeline:
         self.status = "idle" if enabled else "disabled"
         self.error = None
         self.ready = False
+        self.language_policy = "unknown"
         self.inference_seconds = None
         self._gap_pending = False
         self._mutation_lock = asyncio.Lock()
@@ -248,7 +249,9 @@ class AudioPipeline:
 
     def snapshot(self):
         return {"status": self.status, "enabled": self.enabled, "model_ready": self.ready,
-                "model": self.config().get("model", "Qwen3-ASR-0.6B + CAM++"),
+                "model": self.config().get("model", "Qwen3-ASR-1.7B + CAM++"),
+                "language_policy": self.language_policy,
+                "requested_language_policy": "auto",
                 "speaker_model": "CAM++",
                 "segments": copy.deepcopy(list(self.segments)), "speakers": self.tracker.public(),
                 "received_segments": self.received, "processed_segments": self.processed,
@@ -305,9 +308,14 @@ class AudioPipeline:
                 started = time.monotonic()
                 headers = {"Authorization": "Bearer " + config["api_key"]} if config.get("api_key") else {}
                 result = await self.client.post(config["base_url"].rstrip("/") + "/analyze", headers=headers,
-                    json={"audio_b64": base64.b64encode(chunk["wav_bytes"]).decode("ascii")})
+                    json={"audio_b64": base64.b64encode(chunk["wav_bytes"]).decode("ascii"),
+                          "language": "auto"})
                 result.raise_for_status()
                 data = result.json()
+                if (not isinstance(data, dict) or data.get("language_policy") != "auto"
+                        or data.get("requested_language", "auto") != "auto"):
+                    raise ValueError("audio_language_policy_mismatch")
+                self.language_policy = "auto"
                 self.inference_seconds = round(time.monotonic() - started, 3)
                 await self._accept(chunk, data, duration)
                 self.processed += 1
@@ -368,6 +376,7 @@ class AudioPipeline:
                     "overlap": overlap, "is_final": True, "status": "final", "revision": 1,
                     "audio_url": f"/api/sessions/{self.session_id}/audio/{key}.wav",
                     "language": part.get("language", result.get("language", "")),
+                    "language_policy": result.get("language_policy", "unknown"),
                     "inference_seconds": self.inference_seconds, "generation": chunk.get("generation"),
                     "discontinuity": bool(chunk.get("discontinuity")),
                     "timestamp_basis": chunk.get("timestamp_basis", "capture_audio_samples"),

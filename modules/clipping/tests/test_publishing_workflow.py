@@ -177,6 +177,99 @@ def reviewed_media(scene):
             "cover_sha256": scene.manager._digest(scene.folder / "cover.jpg")}
 
 
+def scheduled(scene, *, due=True):
+    from clipper.publication_schedule import PublicationSchedule
+    clock=SimpleNamespace(now=1000.)
+    schedule=PublicationSchedule(scene.settings.data_dir,lambda:clock.now)
+    schedule.initialize({'requested_at':1000.,'first_probe_at':29800.,'cooldown_seconds':28800,
+        'minimum_score':88,'rolling_window_seconds':3600,'max_submissions_per_window':5,
+        'order':'newest_first'},account_uid=42)
+    if due:clock.now=29800.
+    scene.manager.schedule=schedule
+    return schedule,clock
+
+
+@pytest.mark.parametrize('automatic',[False,True])
+def test_schedule_blocks_normal_enqueue_during_pause(workflow,automatic):
+    from clipper.publication_schedule import ScheduleError
+    s=workflow;schedule,clock=scheduled(s,due=False)
+    with pytest.raises(ScheduleError):
+        s.manager.enqueue(s.job,metadata_for(s.job,s.session),automatic=automatic)
+    assert not s.store.publications() and not s.fake.submissions
+
+
+async def test_schedule_exact_permit_submits_once_and_records_probe(workflow):
+    s=workflow;schedule,clock=scheduled(s);metadata=metadata_for(s.job,s.session);media=reviewed_media(s)
+    token=schedule.issue_permit(s.job['id'],42,media,metadata)
+    p=s.manager.enqueue(s.job,metadata,expected_media=media,expected_account_uid=42,schedule_permit=token)
+    await s.manager.run(p['id']);await s.manager.run(p['id'])
+    assert s.store.publication(p['id'])['status']=='submitted'
+    assert len(s.fake.submissions)==1
+    state=schedule.snapshot();assert state['phase']=='draining' and state['inflight'] is None
+    assert len(state['attempts'])==1
+
+
+async def test_schedule_definite_and_uncertain_submission_failures(workflow):
+    s=workflow;schedule,clock=scheduled(s);metadata=metadata_for(s.job,s.session);media=reviewed_media(s)
+    token=schedule.issue_permit(s.job['id'],42,media,metadata)
+    p=s.manager.enqueue(s.job,metadata,expected_media=media,expected_account_uid=42,schedule_permit=token)
+    s.fake.outcomes.append(PublishError('投稿过于频繁',code=137022))
+    await s.manager.run(p['id'])
+    assert schedule.snapshot()['phase']=='cooldown' and schedule.snapshot()['next_due_at']==clock.now+28800
+    clock.now+=28800
+    token=schedule.issue_permit(s.job['id'],42,media,metadata)
+    p=s.manager.enqueue(s.job,metadata,expected_media=media,expected_account_uid=42,schedule_permit=token)
+    s.fake.outcomes.append(PublishError('结果未知',uncertain=True))
+    await s.manager.run(p['id'])
+    assert s.store.publication(p['id'])['status']=='uncertain'
+    assert schedule.snapshot()['phase']=='uncertain' and schedule.snapshot()['inflight']
+    assert len(s.fake.submissions)==2
+
+
+async def test_schedule_activated_during_upload_is_rechecked_before_final_submit(workflow):
+    s=workflow;p=enqueue(s);upload=s.fake.upload_video
+    async def activate(path,progress):
+        value=await upload(path,progress)
+        scheduled(s,due=False)
+        return value
+    s.fake.upload_video=activate
+    await s.manager.run(p['id'])
+    assert s.store.publication(p['id'])['status']=='failed'
+    assert not s.fake.submissions
+
+
+async def test_schedule_rejects_changed_base_metadata_before_upload(workflow):
+    s=workflow;schedule,clock=scheduled(s);metadata=metadata_for(s.job,s.session);media=reviewed_media(s)
+    token=schedule.issue_permit(s.job['id'],42,media,metadata)
+    p=s.manager.enqueue(s.job,metadata,expected_media=media,expected_account_uid=42,schedule_permit=token)
+    s.store.update_publication(p['id'],metadata={**metadata,'title':'改变标题'})
+    await s.manager.run(p['id'])
+    assert s.store.publication(p['id'])['status']=='failed'
+    assert not s.fake.video_uploads and not s.fake.submissions
+
+
+def test_schedule_api_requires_permit_and_only_exposes_safe_summary(publishing_api):
+    s=publishing_api;s.manager=s.app.state.publisher;schedule,clock=scheduled(s)
+    metadata=metadata_for(s.job,s.session);media=reviewed_media(s)
+    token=schedule.issue_permit(s.job['id'],42,media,metadata)
+    response=s.client.get('/api/publishing/schedule')
+    assert response.status_code==200 and response.json()['inflight']['job_id']==s.job['id']
+    assert token not in response.text and 'permit' not in response.text
+    payload={**metadata,'expected_media':media,'expected_account_uid':42}
+    denied=s.client.post('/api/jobs/'+s.job['id']+'/publish',json=payload)
+    assert denied.status_code==422 and not s.fake.submissions
+    accepted=s.client.post('/api/jobs/'+s.job['id']+'/publish',json={**payload,'schedule_permit':token})
+    assert accepted.status_code==202
+    # The final outbound operation is still the ordinary publisher task.
+    for _ in range(100):
+        if s.fake.submissions:break
+        time.sleep(.01)
+    assert len(s.fake.submissions)==1
+    schedule.path.write_text('{bad')
+    unavailable=s.client.get('/api/publishing/schedule')
+    assert unavailable.status_code==503 and unavailable.json()['phase']=='control_error'
+
+
 @pytest.mark.parametrize("mutate_metadata", [False, True])
 async def test_activity_submission_preserves_base_audit_and_blocks_changed_copy(workflow, mutate_metadata):
     import json
@@ -241,7 +334,7 @@ async def test_upload_uses_frozen_reviewed_bytes_if_export_changes_during_networ
     await s.manager.run(p["id"])
     assert s.store.publication(p["id"])["status"] == "submitted"
     assert s.fake.video_uploads == [video] and s.fake.cover_uploads == [cover]
-    assert not list(s.settings.data_dir.glob("publication-*"))
+    assert not [path for path in s.settings.data_dir.glob("publication-*") if path.is_dir()]
 
 
 async def test_account_switch_after_enqueue_prevents_upload(workflow):

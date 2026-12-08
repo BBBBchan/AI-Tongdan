@@ -190,6 +190,29 @@ async def test_busy_live_inference_is_bounded(setup):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("language, expected, policy", [
+    (None, None, "auto"), ("auto", None, "auto"),
+    ("Japanese", "Japanese", "fixed"), ("chinese", "Chinese", "fixed"),
+])
+async def test_live_and_offline_share_automatic_language_contract(setup, language, expected, policy):
+    module = setup.service
+    setup.engine()
+    body = {"audio_b64": base64.b64encode(wav()).decode(), "language": language}
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=module.app), base_url="http://test") as client:
+        response = await client.post("/analyze", headers=AUTH, json=body)
+        assert response.status_code == 200, response.text
+        health = (await client.get("/health", headers=AUTH)).json()
+        invalid = await client.post("/analyze", headers=AUTH, json={**body, "language": "invented"})
+        assert invalid.status_code == 422
+    assert setup.calls[-1][1]["language"] == expected
+    result = response.json()
+    assert result["language_policy"] == policy and result["requested_language"] == (expected or "auto")
+    assert result["language_segments"] == [{"start": 0, "end": 2, "language": "Chinese", "text": "这是测试语音。"}]
+    assert result["speech_intervals"] == [[0, 2]]
+    assert health["online_language_policy"] == "auto" and health["language_policy_version"] == 1
+
+
+@pytest.mark.asyncio
 async def test_wrapper_loads_owned_service_and_preserves_live_route(setup, monkeypatch):
     spec = importlib.util.spec_from_file_location(
         "clipper_owned_audio_wrapper_test", ROOT / "deploy/audio_service.py")

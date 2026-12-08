@@ -18,6 +18,7 @@ import random
 import re
 import shutil
 import time
+import unicodedata
 from urllib.parse import urlparse
 import uuid
 
@@ -64,6 +65,38 @@ def choose_room(rooms, visits, retry_after, now):
     candidates = [r for r in rooms if retry_after.get(str(r["room_id"]), 0) <= now]
     return min(candidates, key=lambda r: (last.get(r["room_id"], 0), r["room_id"]),
                default=None)
+
+
+def normalized_title(value):
+    """Ignore spacing and common title separators, retaining the actual words."""
+    return re.sub(r"[\s:：|｜/／·•_\-—–]+", "",
+                  unicodedata.normalize("NFKC", value).casefold())
+
+
+def read_title_priority(path, now):
+    """A missing, expired or damaged optional preference never stops patrol."""
+    try:
+        if path.is_symlink() or path.stat().st_size > 16384:
+            raise ValueError("invalid_policy_file")
+        policy = json.loads(path.read_text())
+        if (not isinstance(policy, dict) or type(policy.get("version")) is not int
+                or policy["version"] != 1 or type(policy.get("enabled")) is not bool
+                or set(policy) - {"version", "enabled", "title_keywords", "expires_at"}):
+            raise ValueError("invalid_policy")
+        keywords, expires = policy.get("title_keywords"), policy.get("expires_at")
+        if (not isinstance(keywords, list) or not 1 <= len(keywords) <= 8
+                or any(not isinstance(k, str) or not 1 <= len(k) <= 80
+                       or not normalized_title(k) for k in keywords)
+                or type(expires) not in (int, float) or not math.isfinite(expires) or expires <= 0):
+            raise ValueError("invalid_policy")
+        return {"enabled": policy["enabled"], "title_keywords": keywords,
+                "expires_at": expires,
+                "status": ("disabled" if not policy["enabled"] else
+                           "active" if now < expires else "expired")}
+    except FileNotFoundError:
+        return {"enabled": False, "status": "not_configured"}
+    except (OSError, ValueError, TypeError):
+        return {"enabled": False, "status": "invalid"}
 
 
 def folder_bytes(root: Path):
@@ -167,6 +200,19 @@ class FollowingPatrol:
         with (self.directory / "events.jsonl").open("a") as handle:
             handle.write(json.dumps(record, ensure_ascii=False) + "\n")
         print(json.dumps(record, ensure_ascii=False), flush=True)
+
+    def select_room(self, available, now):
+        policy = read_title_priority(self.directory / "priority.json", now)
+        eligible = [r for r in available
+                    if self.state["retry_after"].get(str(r["room_id"]), 0) <= now]
+        matches = []
+        if policy["status"] == "active":
+            keywords = [normalized_title(k) for k in policy["title_keywords"]]
+            matches = [r for r in eligible if any(
+                keyword in normalized_title(str(r.get("title") or "")) for keyword in keywords)]
+        self.save(title_priority={**policy, "matched_count": len(matches)})
+        return choose_room(matches or available, self.state["visits"],
+                           self.state["retry_after"], now)
 
     def cookie_revision(self):
         path = (Path(self.settings.upload_cookie_file) if self.settings.upload_cookie_file
@@ -526,7 +572,7 @@ class FollowingPatrol:
             self.save(status="waiting_for_login" if auth else "waiting_for_following_api",
                       error=self.state['following_error'])
             return
-        room = choose_room(available, self.state["visits"], self.state["retry_after"], time.time())
+        room = self.select_room(available, time.time())
         if not self.state["visits"] and self.config.first_room:
             # Preference applies once and only if the room is actually present
             # in the authenticated live-following list.

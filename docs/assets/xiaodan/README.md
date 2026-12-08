@@ -6,7 +6,7 @@
 | --- | --- | --- |
 | [wave.png](wave.png) | 小担介绍片 v4 角色素材，后续介绍片与宣传包沿用 | 招手欢迎、直播陪伴 |
 | [smug.png](smug.png) | 小担介绍片 v4 角色素材 | 眨眼接梗、弹幕互动 |
-| [focused.png](focused.png) | 小担日记 comic-assets-v2 角色素材 | 专注剪辑、内容制作 |
+| [focused.png](focused.png) | 小担角色素材 | 专注剪辑、内容制作 |
 
 原素材由 imagegen 根据已确认的角色形象生成。此处只复制原文件，没有再次生成、裁切或修改像素。三张图片均为 1254 × 1254 RGBA PNG；README 的缩放由浏览器完成。
 

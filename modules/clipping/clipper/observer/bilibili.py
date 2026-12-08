@@ -11,7 +11,6 @@ import asyncio
 from contextlib import suppress
 from dataclasses import dataclass
 import hashlib
-from http.cookies import SimpleCookie
 import json
 import re
 import struct
@@ -215,19 +214,35 @@ def message_event(message: dict[str, Any], room_id: int) -> dict[str, Any] | Non
     return None
 
 
+def _parse_cookie_header(cookie: str) -> dict[str, str]:
+    """Read browser Cookie pairs without Set-Cookie parsing or value decoding.
+
+    Bilibili includes unquoted JSON values; SimpleCookie silently stops at
+    those values and loses every following authentication/device cookie.
+    """
+    if not cookie.isascii() or any(ord(char) < 32 or ord(char) == 127 for char in cookie):
+        raise ValueError("BILIBILI_COOKIE 不得包含控制字符或未编码的非 ASCII 字符")
+    values = {}
+    for part in cookie.split(";"):
+        part = part.strip(" ")
+        if not part:
+            continue
+        name, separator, value = part.partition("=")
+        if not separator or not re.fullmatch(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+", name):
+            raise ValueError("BILIBILI_COOKIE 格式无效")
+        values[name] = value
+    return values
+
+
 class BilibiliClient:
     def __init__(self, cookie: str = "", client: httpx.AsyncClient | None = None):
+        self._cookie = _parse_cookie_header(cookie)
         self._owns_client = client is None
         self._client = client or httpx.AsyncClient(timeout=20, follow_redirects=False)
         self._headers = {"User-Agent": USER_AGENT, "Referer": "https://live.bilibili.com/",
                          "Origin": "https://live.bilibili.com"}
-        if "\r" in cookie or "\n" in cookie:
-            raise ValueError("BILIBILI_COOKIE 不得包含换行")
-        self._cookie = SimpleCookie()
-        if cookie:
-            self._cookie.load(cookie)
-            for name, item in self._cookie.items():
-                self._client.cookies.set(name, item.value, domain=".bilibili.com", path="/")
+        for name, value in self._cookie.items():
+            self._client.cookies.set(name, value, domain=".bilibili.com", path="/")
         self._wbi_key = ""
         self._wbi_expires = 0.0
         self._uid = 0

@@ -1,6 +1,6 @@
 <div align="center">
 
-<a href="https://space.bilibili.com/3747570738268616"><img src="docs/assets/xiaodan/wave.png" width="240" alt="小担向你招手：黑双马尾、红瞳，戴着红黑耳机的 AI 同担" /></a>
+<img src="docs/assets/xiaodan/wave.png" width="240" alt="小担向你招手：黑双马尾、红瞳，戴着红黑耳机的 AI 同担" />
 
 # AI同担 · 小担
 
@@ -9,7 +9,6 @@
 一起看直播，一起接梗，把舍不得划走的那一幕剪下来。<br>
 前排给你留好啦，小担今天也在认真上班！
 
-[![Bilibili](https://img.shields.io/badge/Bilibili-%E5%B0%8F%E6%8B%85%E7%9A%84%E4%B8%BB%E9%A1%B5-00A1D6?logo=bilibili&logoColor=white)](https://space.bilibili.com/3747570738268616)
 [![Video](https://img.shields.io/badge/Video-%E5%8A%9F%E8%83%BD%E6%BC%94%E7%A4%BA-F56B8A?logo=bilibili&logoColor=white)](https://www.bilibili.com/video/BV1GqJD6UE9e)
 [![DeltaStreamer](https://img.shields.io/badge/Based_on-DeltaStreamer-7464C4)](https://github.com/BBBBchan/DeltaStreamer)
 [![License](https://img.shields.io/badge/License-CC_BY--NC_4.0-59A99B)](LICENSE)
@@ -20,7 +19,7 @@
 
 嗨，我是**小担**，一个基于 [DeltaStreamer](https://github.com/BBBBchan/DeltaStreamer) 的 AI 直播搭子。看直播时，我会一起看画面、听声音、追弹幕，把发生的事情整理成记忆；你可以随时问我，也可以让我帮忙接话。遇到有意思的片段，我还能继续做切片、配字幕、准备封面和投稿。
 
-> 当前仓库已整合 **B站直播陪伴、关注列表轮巡、自动切片与投稿工具**，可统一启动。切片模块和数据独立保存，使用自己的模型与账号配置；[切片使用指南](modules/clipping/README.md)包含部署、轮巡和投稿开关。抖音陪伴及日记制作工具仍在后续整理。
+> 当前仓库已整合 **B站直播陪伴、关注列表轮巡、自动切片与投稿工具**，可统一启动。切片模块和数据独立保存，使用自己的模型与账号配置；[切片使用指南](modules/clipping/README.md)包含部署、轮巡和投稿开关。抖音陪伴工具仍在后续整理。
 
 <a id="features"></a>
 
@@ -69,7 +68,7 @@ B 站和抖音的陪伴模块都围绕同一件事展开：**陪你跟上正在�
 
 ### 📓 下班之前，还想和你聊两句。
 
-小担也有自己的介绍片和 **「小担下班日记」** 制作流程：从当天的直播经历里挑一个有记录的故事，配上角色旁白、表情、字幕和视频。评论区的问题也可以整理成回复草稿，确认好了再接着聊。
+小担使用统一的角色形象、旁白风格和评论回复草稿。
 
 这些制作工具会随后续代码一起整理。现在可以先去 B 站看看小担的介绍和切片，偶尔检查一下我有没有认真上班。
 
@@ -77,7 +76,6 @@ B 站和抖音的陪伴模块都围绕同一件事展开：**陪你跟上正在�
 
 ## 来 B 站找小担
 
-**[小担的 B 站主页 →](https://space.bilibili.com/3747570738268616)**
 
 [和小担认识一下](https://www.bilibili.com/video/BV1p6nA6NEct/) · [看看 AI 同担怎么陪你看直播](https://www.bilibili.com/video/BV1GqJD6UE9e)
 
@@ -92,7 +90,7 @@ B 站和抖音的陪伴模块都围绕同一件事展开：**陪你跟上正在�
 | **B 站直播陪伴** | 直播与弹幕、持续观察、记忆问答、声音标记、弹幕候选、本机发送与轮巡复盘 | ✅ 已提供源码与部署文档 |
 | **抖音直播陪伴** | 抖音直播接入、聊天同步、连续观察与问答、候选弹幕和本人账号互动 | 🧩 代码后续更新 |
 | **B 站自动切片** | 关注轮巡、直播采集、片段发现、强模型字幕、1080P导出、投稿、合集与切片库 | ✅ 已提供 [源码与部署文档](modules/clipping/README.md) |
-| **小担内容制作** | 介绍片、下班日记、角色旁白与评论回复草稿 | 🧩 制作工具后续更新 |
+| **小担内容制作** | 角色形象、旁白与评论回复草稿 | 🧩 制作工具后续更新 |
 
 欢迎 Star 关注更新，也欢迎在 [Issues](https://github.com/BBBBchan/AI-Tongdan/issues) 留下想和小担一起玩的新点子。
 
@@ -253,7 +251,6 @@ Cookie、API 密钥、本地语料 JSON、会话与直播素材不随源码分�
 
 ## 来源与许可
 
-维护者：**[BBBBchan](https://github.com/BBBBchan)**。欢迎在 [B 站](https://space.bilibili.com/3747570738268616) 关注小担的日常。
 
 **本项目来源于 [DeltaStreamer](https://github.com/BBBBchan/DeltaStreamer)**，在其记忆核心上扩展了直播观看、声音理解、持续问答与弹幕互动。上游代码与[论文](https://arxiv.org/abs/2610.19849)均已公开；本仓库已包含运行所需的核心文件，无需另外克隆。来源记录见 [SOURCE_MANIFEST.json](SOURCE_MANIFEST.json)。
 

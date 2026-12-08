@@ -17,8 +17,14 @@ LOCAL_FILES = ("clip.mp4", "cover.jpg", "subtitles.srt")
 PUBLICATION_STATES = {"published", "submitted", "transcoding", "reviewing", "queued",
                       "uploading", "submitting", "uncertain", "failed", "rejected", "private"}
 REVIEW_REASONS = {
+    "quality_repair_pending": "字幕修复候选正在核验，暂不自动投稿。",
+    "quality_repair_requires_changes": "字幕修复候选仍有缺漏或误识别，暂不自动投稿。",
+    "audio_language_policy_mismatch": "语音服务的语言策略尚未统一，等待更新后重新识别。",
     "source_overlap": "与已投稿或待投稿片段的源时间重叠，需要重新选段。",
     "editorial_review_requires_changes": "内容、标题或简介需修改后重新审核。",
+    "editorial_material_subtitle_error": "字幕问题影响关键事实或完整理解，需要修正后重新审核。",
+    "editorial_subtitle_assessment_invalid": "字幕问题的审稿依据不完整，需要重新核对。",
+    "editorial_policy_review_interrupted": "本次字幕策略复审中断，结果尚未确认。",
     "editorial_evidence_invalid": "标题或内容的证据核验未通过。",
     "editorial_numeric_claim_without_evidence": "数字表述缺少足够证据。",
     "editorial_copy_invalid": "标题或简介未通过内容检查。",
@@ -31,6 +37,8 @@ REVIEW_REASONS = {
     "aligned_captions_missing": "缺少完成时间对齐的字幕。",
     "caption_text_coverage_mismatch": "字幕与完整语音文本不一致。",
     "caption_timing_invalid": "字幕时间需要重新核对。",
+    "caption_alignment_suspect": "字幕存在异常长停留或时间错位，需要分段复听后重审。",
+    "publication_policy_disabled": "自动投稿已暂停，审稿结果已保留。",
     "caption_repetition_compressed": "重复语音的字幕时间需要核对。",
     "original_comparison_incomplete": "语音复听对比尚未完成。",
     "asr_speech_coverage_gap": "语音识别可能漏掉部分人声。",

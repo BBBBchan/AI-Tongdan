@@ -9,7 +9,7 @@ from clipper.bili_activities import digest, submission_activity, topic_candidate
 from clipper.bili_publish import BiliPublisher, PublishError
 
 
-META = {"title": "小担工作日记【AI全民制作人】", "description": "原创 AI 漫画",
+META = {"title": "AI创作示例【AI全民制作人】", "description": "原创 AI 漫画",
         "tid": 182, "copyright": 1, "source": "", "tags": ["小担", "AI漫画"]}
 RULE = {"topic_name": "AI整活全宇宙", "activity_name": "AI全民制作人三期",
         "activity_url": "https://www.bilibili.com/blackboard/era/GBslbhKUtDJ8QpLc.html",
@@ -68,7 +68,7 @@ async def test_authorized_single_tag_addition_binds_base_and_final(policy):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("change,reason", [
     ({"copyright": 2, "source": "https://live.bilibili.com/1"}, "copyright_not_eligible"),
-    ({"title": "小担工作日记"}, "activity_title_suffix_required"),
+    ({"title": "AI创作示例"}, "activity_title_suffix_required"),
     ({"tid": 230}, "activity_category_requirement"),
 ])
 async def test_eligibility_is_more_than_platform_code_zero(policy, change, reason):
@@ -87,15 +87,6 @@ async def test_manual_not_selected_and_no_network(policy):
     assert final == META and receipt["reason"] == "not_automatic"
 
 
-@pytest.mark.asyncio
-async def test_trusted_daily_passthrough_is_automatic(policy):
-    job = {**JOB, "daily_report_date": "2026-10-23", "publication_metadata": META,
-           "provenance": {"kind": "daily_report_passthrough", "report_date": "2026-10-23"}}
-    final, receipt = await choose(policy, job=job, automatic=False)
-    assert receipt["status"] == "selected"
-    job["publication_metadata"] = {**META, "title": "different frozen title"}
-    final, receipt = await choose(policy, job=job, automatic=False)
-    assert receipt["reason"] == "not_automatic"
 
 
 @pytest.mark.asyncio

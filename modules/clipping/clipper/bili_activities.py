@@ -62,15 +62,7 @@ def topic_candidates(rows, metadata, rules, job):
 
 
 def automatic_source(publication, job):
-    if publication.get("automatic") is True:
-        return True
-    provenance = job.get("provenance") or {}
-    # Daily reports enter the same local publish API as manual uploads. Only
-    # their frozen passthrough provenance and unchanged metadata qualify here.
-    return (provenance.get("kind") == "daily_report_passthrough"
-            and bool(job.get("daily_report_date"))
-            and job["daily_report_date"] == provenance.get("report_date")
-            and job.get("publication_metadata") == publication.get("metadata"))
+    return publication.get("automatic") is True
 
 
 def current_details(candidate, details, now):

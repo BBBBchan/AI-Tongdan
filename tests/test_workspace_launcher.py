@@ -25,6 +25,7 @@ def test_default_suite_is_isolated_and_does_not_start_patrol(tmp_path):
     assert cfg["clip_data"] == tmp_path / "modules/clipping/data"
     assert cfg["environment"]["CLIPPER_ENABLED"] == "1"
     assert all("--data-dir" in s.command and str(cfg["clip_data"]) in s.command for s in services[2:])
+    assert all("scripts/with_runtime_storage.py" in s.command for s in services[2:])
     assert all("publish" not in arg for service in services for arg in service.command)
 
 
@@ -41,6 +42,7 @@ def test_explicit_patrol_uses_same_data_and_api(tmp_path):
     cfg = config(tmp_path, "--patrol", "--clipper-port", "8766")
     services = service_plan(cfg)
     assert services[-1].name == "clipping-patrol"
+    assert "scripts/with_runtime_storage.py" in services[-1].command
     assert "http://127.0.0.1:8766" in services[-1].command
     assert str(cfg["clip_data"] / "following-patrol") in services[-1].command
 

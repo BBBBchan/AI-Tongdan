@@ -217,7 +217,7 @@ async def test_whole_clip_strong_asr_uses_independent_audio_endpoint(tmp_path):
         called.append(str(request.url))
         assert request.headers["authorization"] == "Bearer independent-test-key"
         return httpx.Response(200, json={"text": "你好", "words": [{"start": .2, "end": 1., "text": "你好"}],
-            "model": MODEL, "aligner": ALIGNER, "timing_basis": "forced_alignment", "duration": 4.})
+            "model": MODEL, "aligner": ALIGNER, "timing_basis": "forced_alignment", "duration": 4., "language_policy": "auto"})
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         events, report = await review_subtitles(settings, folder, [], {"start": 0., "end": 4.}, 1920, 1080,
             offset=0, has_audio=True, source={"model_profile": "extra-gpu", "streamer": "测试主播"},
@@ -247,7 +247,12 @@ async def test_semantic_review_uses_independent_model_endpoint_and_lock(tmp_path
     def handler(request):
         called.append(str(request.url))
         assert request.headers["authorization"] == "Bearer independent-test-key"
-        value = {"ready": True, "caption_ids": [0], "evidence_quote": "唱完这首歌", "title_body": "唱完这首歌",
+        value = {"ready": True,
+                 "subtitle_assessment": {"severity": "none", "core_meaning_clear": True, "issues": []},
+              "language_claim": {"depends_on_unusual_wording": False, "claims": []},
+                 "content_focus": {"format": "other", "watchpoint": "唱完这首歌",
+                                   "essential_facts": [{"fact": "明确说唱完这首歌", "caption_ids": [0], "frame_indices": []}]},
+                 "caption_ids": [0], "evidence_quote": "唱完这首歌", "title_body": "唱完这首歌",
                  "cover_text": "唱完这首歌", "tags": ["唱歌"], "tag_evidence": [{"tag": "唱歌", "caption_ids": [0]}], "tid": 31}
         return httpx.Response(200, json={"choices": [{"finish_reason": "stop", "message": {"content": json.dumps(value)}}]})
     client_type = httpx.AsyncClient

@@ -200,3 +200,39 @@ def test_symlinked_directories_are_not_followed(case, tmp_path, component):
 def test_absent_or_non_mapping_job_fails_closed(case):
     for job in [None, [], {}, {"id": "0123456789abcdef"}, {"id": "0123456789abcdef", "live_publication_review": []}]:
         assert not bounded_validation_retry(case.data, job, 2, case.quote, case.numeric)
+
+
+def test_version_four_can_admit_exact_missing_id_for_complete_review_without_writes(case):
+    from clipper.live_publishing import check_evidence_quote
+    from clipper.quote_repair import diagnose_quote
+    case.job["live_publication_review"]["validation_version"] = 3
+    case.report["validation_version"] = 3
+    case.report["candidate"]["caption_ids"] = [0]
+    case.save()
+    before = {path.name: path.read_bytes() for path in case.folder.iterdir()}
+    before_job = deepcopy(case.job)
+    assert not bounded_validation_retry(case.data, case.job, 4, check_evidence_quote, case.numeric)
+    assert bounded_validation_retry(case.data, case.job, 4, check_evidence_quote, case.numeric,
+                                    quote_repair=diagnose_quote)
+    assert case.job == before_job
+    assert before == {path.name: path.read_bytes() for path in case.folder.iterdir()}
+    assert case.report["candidate"]["caption_ids"] == [0]
+
+
+@pytest.mark.parametrize("problem", ["gap", "changed_word", "overlap_block", "same_version"])
+def test_metadata_repair_does_not_bypass_other_admission_guards(case, problem):
+    from clipper.live_publishing import check_evidence_quote
+    from clipper.quote_repair import diagnose_quote
+    case.report["candidate"]["caption_ids"] = [0]
+    if problem == "gap":
+        case.subtitles["reviewed_subtitles"][1].update(start=20, end=21)
+    elif problem == "changed_word":
+        case.report["candidate"]["evidence_quote"] = "二百零八千克，这是怎么了？"
+    elif problem == "overlap_block":
+        # An older quote-error report remains on disk after a newer overlap hold.
+        case.job["live_publication_review"]["reason"] = "source_overlap"
+    else:
+        case.job["live_publication_review"]["validation_version"] = 4
+    case.save()
+    assert not bounded_validation_retry(case.data, case.job, 4, check_evidence_quote, case.numeric,
+                                        quote_repair=diagnose_quote)

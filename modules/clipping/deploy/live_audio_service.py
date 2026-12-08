@@ -28,9 +28,13 @@ import torch
 import torchaudio.compliance.kaldi as kaldi
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+from asr_language_policy import (LANGUAGE_POLICY_VERSION, SUPPORTED_LANGUAGES,
+    VAD_OPTIONS, aggregate_language, detected_language, normalize_language,
+    policy_metadata)
 ROOT = HERE.parent
 SHARED_MODELS = ROOT.parents[1] / "data/models"
 VENDOR = ROOT.parents[1] / "deploy/audio/vendor"
@@ -143,14 +147,16 @@ class AudioEngine:
     @torch.inference_mode()
     def analyze(self, audio: np.ndarray, language: str | None):
         started = time.perf_counter()
+        language = normalize_language(language)
         wave_tensor = torch.from_numpy(audio.copy())
         duration = len(audio) / SAMPLE_RATE
         regions = self.speech_timestamps(wave_tensor, self.vad, sampling_rate=SAMPLE_RATE,
-            threshold=0.55, min_speech_duration_ms=250, min_silence_duration_ms=180,
-            speech_pad_ms=80, max_speech_duration_s=5, return_seconds=False)
+            **VAD_OPTIONS, max_speech_duration_s=5, return_seconds=False)
         vad_ms = (time.perf_counter() - started) * 1000
         speech_seconds = sum(r['end'] - r['start'] for r in regions) / SAMPLE_RATE
-        response = {'text': '', 'language': '', 'duration': duration,
+        response = {'text': '', 'language': 'unknown', 'duration': duration,
+            **policy_metadata(language), 'language_segments': [],
+            'speech_intervals': [[r['start'] / SAMPLE_RATE, r['end'] / SAMPLE_RATE] for r in regions],
             'speech': bool(regions), 'speech_ratio': min(1.0, speech_seconds / duration),
             'speech_regions': [{'start': r['start'] / SAMPLE_RATE, 'end': r['end'] / SAMPLE_RATE} for r in regions],
             'segments': [], 'embedding': None, 'overlap': 'unknown',
@@ -182,7 +188,8 @@ class AudioEngine:
             span = len(chunk) / SAMPLE_RATE
             start, end = group['start'] / SAMPLE_RATE, group['end'] / SAMPLE_RATE
             voiced_seconds = sum(max(0, min(group['end'], r['end']) - max(group['start'], r['start'])) for r in regions) / SAMPLE_RATE
-            segment = {'start': start, 'end': end, 'text': text, 'language': result.language,
+            segment = {'start': start, 'end': end, 'text': text,
+                'language': detected_language(getattr(result, 'language', None)),
                 'speech_ratio': min(1.0, voiced_seconds / span), 'embedding': None,
                 'speaker_eligible': False, 'speaker_quality': 'too_short',
                 'consistency_cosine': None,
@@ -209,7 +216,9 @@ class AudioEngine:
             response['segments'].append(segment)
         response['metadata']['speaker_ms'] = round((time.perf_counter() - speaker_started) * 1000, 2)
         response['text'] = ' '.join(s['text'] for s in response['segments'] if s['text'])
-        response['language'] = ','.join(dict.fromkeys(s['language'] for s in response['segments'] if s['language']))
+        response['language_segments'] = [{key: segment[key] for key in ('start', 'end', 'language', 'text')}
+                                         for segment in response['segments']]
+        response['language'] = aggregate_language(response['language_segments'])
         if len(response['segments']) == 1:
             response['embedding'] = response['segments'][0]['embedding']
         response['metadata']['total_ms'] = round((time.perf_counter() - started) * 1000, 2)
@@ -253,6 +262,11 @@ class AnalyzeRequest(BaseModel):
     audio_b64: str = Field(min_length=1, max_length=1_400_000)
     language: str | None = Field(default=None, max_length=30)
 
+    @field_validator('language', mode='before')
+    @classmethod
+    def language_policy(cls, value):
+        return normalize_language(value)
+
 
 def authorize(authorization):
     supplied = authorization.removeprefix('Bearer ') if authorization else ''
@@ -267,6 +281,8 @@ async def health(authorization: str | None = Header(default=None)):
         'model': ENGINE.asr_model_name if ENGINE is not None else ASR_MODEL.name,
         'speaker_model': 'CAM++',
         'overlap_detection': False, 'source_separation': False, 'native_streaming': False,
+        'online_language_policy': 'auto', 'language_policy_version': LANGUAGE_POLICY_VERSION,
+        'supported_languages': list(SUPPORTED_LANGUAGES),
         'max_audio_seconds': MAX_SECONDS, 'sample_rate': SAMPLE_RATE}
 
 

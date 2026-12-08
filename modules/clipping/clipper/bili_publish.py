@@ -78,6 +78,7 @@ class BiliPublisher:
                 pass
         self._secrets = {self._cookie, *self._cookies.values()}
         self._secrets |= {unquote(value) for value in self._secrets}
+        self._retirement_account_cache: tuple[int, float] | None = None
         options = dict(
             transport=transport,
             follow_redirects=False,
@@ -158,6 +159,15 @@ class BiliPublisher:
                 else "连接 B站失败，请稍后重试",
                 uncertain=final_submit,
             ) from None
+        # Risk-control pages are often HTML, so preserve the HTTP refusal
+        # before attempting JSON decoding. A write's outcome stays ambiguous.
+        if response.status_code in {412, 429}:
+            raise PublishError(
+                "B站暂时限制访问，请稍后重试" if response.status_code == 412
+                else "B站请求过于频繁，请稍后重试",
+                code=-412 if response.status_code == 412 else 429,
+                uncertain=final_submit,
+            )
         # HTTP 5xx can occur after a write is committed, regardless of body shape.
         if response.status_code >= 500:
             raise PublishError("B站服务暂时异常，请到创作中心核对",
@@ -187,6 +197,201 @@ class BiliPublisher:
         except PublishError as exc:
             result["error"] = str(exc)
         return result
+
+    async def _retirement_account(self, expected_uid: int) -> int:
+        uid = _integer(expected_uid)
+        if not uid or uid <= 0:
+            raise PublishError("淘汰任务需要有效的目标账号")
+        cached = self._retirement_account_cache
+        if cached and cached[0] == uid and 0 <= time.monotonic()-cached[1] < 60:
+            return uid
+        self._retirement_account_cache = None
+        # account() intentionally converts errors into a UI summary. Keep the
+        # original refusal code here so a read failure cannot look like a
+        # definitive visibility-write rejection to the retirement worker.
+        body = await self._request("GET", "/x/web-interface/nav", api=True)
+        account = body.get("data")
+        if not isinstance(account, dict) or account.get("isLogin") is not True:
+            raise PublishError("淘汰任务账号未登录", code=-101)
+        if _integer(account.get("mid")) != uid:
+            raise PublishError("淘汰任务账号与目标账号不符")
+        self._retirement_account_cache = (uid, time.monotonic())
+        return uid
+
+    @staticmethod
+    def _retirement_archive(archive: Any, uid: int, aid: int | None = None) -> dict[str, Any]:
+        if not isinstance(archive, dict):
+            raise PublishError("B站未返回可核验的稿件信息")
+        actual_aid = _integer(archive.get("aid"))
+        bvid = archive.get("bvid")
+        if (not actual_aid or actual_aid <= 0 or aid is not None and actual_aid != aid
+                or _integer(archive.get("mid")) != uid
+                or not isinstance(bvid, str) or not re.fullmatch(r"BV[0-9A-Za-z]{10}", bvid)):
+            raise PublishError("稿件编号或所属账号无法核实")
+        return {"aid": actual_aid, "bvid": bvid, "owner_uid": uid}
+
+    @staticmethod
+    def _retirement_count(value: Any) -> int | None:
+        number = _integer(value)
+        return number if number is not None and number >= 0 else None
+
+    @staticmethod
+    def _retirement_time(value: Any, observed_at: float) -> int | None:
+        number = _integer(value)
+        return number if number is not None and 0 < number <= observed_at else None
+
+    async def creator_archives(self, expected_uid: int) -> list[dict[str, Any]]:
+        """Read owned creator rows, preserving missing statistics as unknown."""
+        uid = await self._retirement_account(expected_uid)
+        rows: list[dict[str, Any]] = []
+        seen: set[int] = set()
+        for page_number in range(1, 201):
+            if page_number > 1:
+                # Creator management rejects rapid page bursts; pace reads as
+                # well as writes rather than retrying rejected pagination.
+                await asyncio.sleep(1)
+            body = await self._request("GET", "/x/web/archives", params={
+                "status": "pubed", "pn": page_number, "ps": 10, "coop": 1, "interactive": 1})
+            data = body.get("data")
+            page = data.get("page") if isinstance(data, dict) else None
+            items = data.get("arc_audits") if isinstance(data, dict) else None
+            total = self._retirement_count(page.get("count")) if isinstance(page, dict) else None
+            if (not isinstance(items, list) or not isinstance(page, dict)
+                    or _integer(page.get("pn")) != page_number
+                    or _integer(page.get("ps")) != 10 or total is None):
+                raise PublishError("B站稿件分页信息无法核实")
+            added = 0
+            for item in items:
+                if not isinstance(item, dict):
+                    raise PublishError("B站稿件列表格式异常")
+                archive, stats = item.get("Archive"), item.get("stat")
+                identity = self._retirement_archive(archive, uid)
+                if identity["aid"] in seen:
+                    continue
+                seen.add(identity["aid"])
+                added += 1
+                stats = stats if isinstance(stats, dict) else {}
+                rows.append({**identity,
+                    "published_at": self._retirement_time(archive.get("ptime"), time.time()),
+                    "views": self._retirement_count(stats.get("view")),
+                    "comments": self._retirement_count(stats.get("reply")),
+                    "state": _integer(archive.get("state")),
+                    "is_only_self": _integer(archive.get("is_only_self")),
+                    "title": self._clean(archive.get("title"), 160)})
+            if len(seen) >= total:
+                return rows
+            if not added:
+                raise PublishError("B站稿件分页重复或不完整")
+        raise PublishError("B站稿件列表超过单次核查上限")
+
+    async def retirement_snapshot(self, aid: int, expected_uid: int) -> dict[str, Any]:
+        """Fresh owner, visibility, public counters and full-comment proof.
+
+        Creator ptime and public pubdate must both be known; use the later one
+        so editing or delayed publication cannot prematurely age a video.
+        """
+        uid = await self._retirement_account(expected_uid)
+        aid = _integer(aid)
+        if not aid or aid <= 0:
+            raise PublishError("稿件编号无效")
+        body = await self._request("GET", "/x/vupre/web/archive/view", params={"aid": aid})
+        data = body.get("data")
+        archive = data.get("archive") if isinstance(data, dict) else None
+        identity = self._retirement_archive(archive, uid, aid)
+        state, only_self = _integer(archive.get("state")), _integer(archive.get("is_only_self"))
+        result = {**identity, "state": state, "is_only_self": only_self,
+                  "title": self._clean(archive.get("title"), 160), "observed_at": time.time()}
+        if only_self == 1 or state == -50:
+            return {**result, "visibility": "private"}
+        if state != 0 or only_self != 0:
+            raise PublishError("稿件当前公开状态无法核实")
+        try:
+            response = await self._public.get(API + "/x/web-interface/view", params={"aid": aid})
+        except httpx.HTTPError:
+            raise PublishError("无法核实稿件的公开数据") from None
+        public = self._decode(response)
+        self._check_code(public)
+        public = public.get("data")
+        owner = public.get("owner") if isinstance(public, dict) else None
+        if (not response.is_success or not isinstance(public, dict)
+                or _integer(public.get("aid")) != aid or public.get("bvid") != identity["bvid"]
+                or not isinstance(owner, dict) or _integer(owner.get("mid")) != uid
+                or _integer(public.get("state")) != 0):
+            raise PublishError("稿件公开编号或所属账号无法核实")
+        reply = await self._request("GET", "/x/v2/reply", api=True,
+                                    params={"type": 1, "oid": aid, "pn": 1, "ps": 1, "sort": 0})
+        reply_data = reply.get("data")
+        reply_data = reply_data if isinstance(reply_data, dict) else {}
+        page = reply_data.get("page")
+        total = self._retirement_count(page.get("acount")) if isinstance(page, dict) else None
+        replies, top, upper = reply_data.get("replies"), reply_data.get("top"), reply_data.get("upper")
+        comments_present = None
+        if (bool(replies) or isinstance(top, dict) and any(bool(v) for v in top.values())
+                or isinstance(upper, dict) and bool(upper.get("top"))
+                or bool(reply_data.get("top_replies")) or bool(reply_data.get("hots"))):
+            comments_present = True
+        elif total is not None and total > 0:
+            comments_present = True
+        elif (total == 0 and "replies" in reply_data and replies in (None, [])
+                and "top" in reply_data and (top is None or top == {})
+                and isinstance(upper, dict) and "top" in upper and upper["top"] is None):
+            comments_present = False
+        control = reply_data.get("control") or {}
+        config = reply_data.get("config") or {}
+        if (isinstance(control, dict) and (control.get("is_up_closed") is True
+                                          or control.get("input_disable") is True)
+                or isinstance(config, dict) and (config.get("showreply") is False
+                                                or config.get("read_only") is True)):
+            total = None
+            if comments_present is not True:
+                comments_present = None
+        observed = time.time()
+        creator_time = self._retirement_time(archive.get("ptime"), observed)
+        public_time = self._retirement_time(public.get("pubdate"), observed)
+        stats = public.get("stat")
+        stats = stats if isinstance(stats, dict) else {}
+        return {**result, "visibility": "public", "observed_at": observed,
+                "published_at": max(creator_time, public_time) if creator_time and public_time else None,
+                "creator_published_at": creator_time, "public_pubdate": public_time,
+                "views": self._retirement_count(stats.get("view")),
+                "comments": self._retirement_count(stats.get("reply")),
+                "comments_total": total, "comments_present": comments_present}
+
+    async def set_only_self(self, aid: int, expected_uid: int) -> dict[str, Any]:
+        """One visibility-only write; an ambiguous response must be reconciled.
+
+        Official creator JS references checked 2026-11-01:
+        https://s1.hdslb.com/bfs/static/studio/creativecenter-platform-next/static/js/async/js/creativecenter-v3.950.af66a32c.js
+        https://s1.hdslb.com/bfs/static/studio/creativecenter-platform-next/static/js/async/js/creativecenter-v3.4335.af66a32c.js
+        """
+        try:
+            uid = await self._retirement_account(expected_uid)
+            aid = _integer(aid)
+            if not aid or aid <= 0:
+                raise PublishError("稿件编号无效")
+            # Only identity verification is cached. Owned archive information
+            # is still fetched at every action boundary.
+            body = await self._request("GET", "/x/vupre/web/archive/view", params={"aid": aid})
+            detail = body.get("data")
+            archive = detail.get("archive") if isinstance(detail, dict) else None
+            self._retirement_archive(archive, uid, aid)
+            csrf = self._require_cookie(csrf=True)
+        except PublishError as exc:
+            exc.retirement_preflight = True
+            raise
+        try:
+            # The creator client's POST interceptor URL-encodes ordinary data
+            # and adds body csrf as well as the endpoint's query csrf. Only
+            # requests explicitly marked _isJSON_ use JSON; this one is not.
+            await self._request("POST", "/x/vu/web/edit/visibility", final_submit=True,
+                                params={"csrf": csrf},
+                                data={"aid": aid, "is_only_self": 1, "csrf": csrf})
+        except PublishError as exc:
+            if exc.uncertain:
+                raise PublishError("可见性修改结果暂时无法确认，请先回查稿件状态",
+                                   code=exc.code, uncertain=True) from None
+            raise
+        return {"aid": aid, "is_only_self": 1, "accepted": True}
 
     async def categories(self) -> list[dict[str, Any]]:
         body = await self._request("GET", "/x/vupre/web/archive/pre")

@@ -121,6 +121,93 @@ def test_policy_disabled_keeps_completed_clip_unpublished(setup):
     assert s.publisher.calls == []
 
 
+def test_scheduled_inventory_keeps_review_ready_without_submitting_or_repeating(setup):
+    s = setup
+    arm(s, True)
+    policy = publication_policy(s.settings)
+    policy['submission_mode'] = 'scheduled_inventory'
+    atomic_json(s.ctl.policy_path, policy)
+    calls = []
+    metadata = {'title': 'reviewed title'}
+    async def review(*args):
+        calls.append('review')
+        return metadata, {'status': 'ready', 'decision': {'ready': True}, 'outcome': 'ready'}
+    async def apply(job, copy, result):
+        s.store.update_job(job['id'], publication_metadata=copy, live_publication_review=result)
+    s.ctl.review, s.ctl.apply_review = review, apply
+    async def run():
+        await s.ctl.process('j')
+        await s.ctl.tick()
+        await s.ctl.process('j')
+    asyncio.run(run())
+    assert calls == ['review']
+    assert s.publisher.calls == []
+    staged = s.store.job('j')['live_publication_review']
+    assert staged['status'] == staged['outcome'] == 'ready'
+    assert staged['publication_status'] == 'awaiting_schedule'
+    assert staged['approved_metadata'] == metadata
+    assert staged['expected_media'] == {
+        'video_sha256': hashlib.sha256(b'reviewed video').hexdigest(),
+        'cover_sha256': hashlib.sha256(b'final cover').hexdigest(),
+    }
+    disk = json.loads((s.settings.data_dir/'exports/j/publication-review.json').read_text())
+    assert disk['expected_media'] == staged['expected_media']
+    assert disk['decision']['ready'] is True
+
+
+def test_schedule_enabled_during_review_parks_the_completed_approval(setup):
+    s = setup
+    arm(s, True)
+    async def review(*args):
+        policy = publication_policy(s.settings)
+        policy['submission_mode'] = 'scheduled_inventory'
+        atomic_json(s.ctl.policy_path, policy)
+        return {}, {'status': 'ready', 'decision': {'ready': True}}
+    async def apply(*args): pass
+    s.ctl.review, s.ctl.apply_review = review, apply
+    asyncio.run(s.ctl.process('j'))
+    assert s.publisher.calls == []
+    assert s.store.job('j')['live_publication_review']['publication_status'] == 'awaiting_schedule'
+
+
+@pytest.mark.parametrize("pause_at", ["review", "account", "apply"])
+def test_pausing_during_review_cannot_enqueue_a_publication(setup, pause_at):
+    s = setup
+    arm(s, True)
+    def pause():
+        policy = publication_policy(s.settings)
+        policy["enabled"] = False
+        atomic_json(s.ctl.policy_path, policy)
+    async def review(*args):
+        if pause_at == "review": pause()
+        return {}, {"status": "ready", "reason": "reviewed"}
+    async def account(fresh=False):
+        if pause_at == "account": pause()
+        return {"logged_in": True, "uid": 42}
+    async def apply(*args):
+        if pause_at == "apply": pause()
+    s.ctl.review, s.ctl.apply_review, s.publisher.account = review, apply, account
+    asyncio.run(s.ctl.process("j"))
+    assert s.publisher.calls == []
+    review = s.store.job("j")["live_publication_review"]
+    assert review["status"] == "ready" and review["publication_status"] == "paused"
+    assert not publication_policy(s.settings)["enabled"]
+
+
+def test_account_policy_change_after_review_prevents_enqueue(setup):
+    s = setup
+    arm(s, True)
+    async def review(*args): return {}, {"status": "ready"}
+    async def apply(*args):
+        policy = publication_policy(s.settings)
+        policy["account_uid"] = 999
+        atomic_json(s.ctl.policy_path, policy)
+    s.ctl.review, s.ctl.apply_review = review, apply
+    asyncio.run(s.ctl.process("j"))
+    assert s.publisher.calls == []
+    assert s.store.job("j")["live_publication_review"]["reason"] == "publication_account_changed"
+
+
 def test_render_callback_and_background_scan_cannot_duplicate(setup):
     s = setup
     arm(s, True)
@@ -300,6 +387,13 @@ def test_compressed_repetition_is_rejected_even_with_short_cue_duration():
     value["words"].append({"start": 89, "end": 89.4, "text": text})
     value["reviewed_subtitles"].append({"start": 89, "end": 89.4, "text": text})
     with pytest.raises(ValueError, match="caption_repetition_compressed"):
+        check_subtitle_integrity(value, 90)
+
+
+def test_stretched_short_caption_is_held_for_alignment_review():
+    value = report()
+    value["reviewed_subtitles"][0]["end"] = 10
+    with pytest.raises(ValueError, match="caption_alignment_suspect"):
         check_subtitle_integrity(value, 90)
 
 

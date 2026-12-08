@@ -84,3 +84,5 @@ button,input,select { font:inherit; } button,a,select { -webkit-tap-highlight-co
 .status-tabs button.blocked-filter.selected { background:#fbe9ee; border-color:#d898a5; }
 .status-tabs button:focus-visible { outline:2px solid #9671bb; outline-offset:2px; }
 .library-toolbar .search-sort { align-self:flex-end; }
+
+.library-pagination{display:flex;justify-content:center;align-items:center;gap:20px;padding:32px 0;color:#7b827e;font-size:13px}.library-pagination button{padding:9px 16px;border:1px solid #dfe5e0;border-radius:8px;background:#fff;color:#40584b;font:inherit;cursor:pointer}.library-pagination button:disabled{opacity:.4;cursor:default}.clip-card{content-visibility:auto;contain-intrinsic-size:auto 360px}

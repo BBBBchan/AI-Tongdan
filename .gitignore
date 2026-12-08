@@ -63,3 +63,17 @@ endpoint*.json
 /modules/clipping/static/fonts/*.otf
 /modules/clipping/static/vendor/
 **/node_modules/
+
+# Generated inspection and build reports
+**/*.sqlite-wal
+**/*.sqlite-shm
+**/*.sqlite-journal
+**/*.cookie
+*.map
+
+# Ignore directory symlinks as well as ordinary runtime directories
+**/node_modules
+**/secrets
+**/private
+**/cache
+**/runtime

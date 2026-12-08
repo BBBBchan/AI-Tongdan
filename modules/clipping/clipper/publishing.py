@@ -333,6 +333,8 @@ class PublicationManager:
             from .bili_publish import BiliPublisher
             client_factory = BiliPublisher
         self.settings, self.store, self.client_factory = settings, store, client_factory
+        from .publication_schedule import PublicationSchedule
+        self.schedule = PublicationSchedule(settings.data_dir)
         self.slot = asyncio.Semaphore(1)
         self._categories = (0, [])
         self._account = (0, {})
@@ -385,7 +387,8 @@ class PublicationManager:
             raise ValueError("该投稿分区当前不可用，请重新选择")
         return metadata
 
-    def enqueue(self, job, metadata, automatic=False, expected_media=None, expected_account_uid=None):
+    def enqueue(self, job, metadata, automatic=False, expected_media=None, expected_account_uid=None,
+                schedule_permit=None):
         if job["status"] != "complete":
             raise ValueError("只有已完成的成片可以投稿")
         validate_publication_duration(job.get("duration"))
@@ -413,13 +416,31 @@ class PublicationManager:
             expected_account_uid = _positive_id(expected_account_uid)
             if not expected_account_uid:
                 raise ValueError("无法确认目标投稿账号")
+        self.schedule.validate_permit(job['id'], expected_account_uid, expected_media, metadata, schedule_permit)
         values = {"metadata": metadata, "title": metadata["title"], "anchor_id": job["anchor_id"],
-                  "session_id": job["session_id"], "automatic": automatic, "status": "queued",
+                  "session_id": job["session_id"], "automatic": automatic or schedule_permit is not None, "status": "queued",
                   "progress": 0, "error": None, "capture_span": capture,
-                  "expected_media": expected_media, "expected_account_uid": expected_account_uid}
+                  "expected_media": expected_media, "expected_account_uid": expected_account_uid,
+                  "schedule_permit": schedule_permit, "platform_code": None}
         if old:
-            return self.store.update_publication(old["id"], **values)
-        return self.store.create_publication(job["id"], **values)
+            publication = self.store.update_publication(old["id"], **values)
+        else:
+            publication = self.store.create_publication(job["id"], **values)
+        self.schedule.bind_publication(job['id'], expected_account_uid, expected_media, metadata,
+                                       schedule_permit, publication['id'])
+        return publication
+
+    def _schedule_result(self, publication, status, platform_code=None):
+        token = publication.get('schedule_permit')
+        if not token:
+            return
+        try:
+            self.schedule.record_result(publication['job_id'], token, status,
+                platform_code=platform_code, publication_id=publication['id'])
+        except ValueError as exc:
+            # Leave a malformed/uncertain schedule closed; never turn a result
+            # bookkeeping failure into an untracked second outbound request.
+            self.store.update_publication(publication['id'], schedule_error=getattr(exc, 'code', 'schedule_result_error'))
 
     async def run(self, pid):
         from .bili_publish import PublishError
@@ -430,6 +451,8 @@ class PublicationManager:
             folder = self.settings.data_dir / "exports" / p["job_id"]
             frozen = None
             try:
+                self.schedule.validate_permit(p['job_id'], p.get('expected_account_uid'),
+                    p.get('expected_media'), p['metadata'], p.get('schedule_permit'), pid)
                 # The private copies are the exact files both inspected and uploaded.
                 # Renderers may atomically replace exports while network uploads wait.
                 frozen = tempfile.TemporaryDirectory(prefix="publication-", dir=self.settings.data_dir)
@@ -495,6 +518,10 @@ class PublicationManager:
                         BiliPublisher.submission_payload(submitted_metadata, video, cover))
                     self.store.update_publication(pid, activity_selection=activity,
                                                   submission_metadata=submitted_metadata)
+                    # Atomically consume the exact permission immediately
+                    # before the durable non-idempotent submission checkpoint.
+                    self.schedule.consume_permit(p['job_id'], account['uid'], actual_media,
+                        p['metadata'], p.get('schedule_permit'), pid)
                     # This checkpoint must be durable before the non-idempotent HTTP call.
                     self.store.update_publication(pid, status="submitting", progress=90)
                     result = await client.submit(submitted_metadata, video, cover)
@@ -505,18 +532,22 @@ class PublicationManager:
                                                   url=f"https://www.bilibili.com/video/{result['bvid']}/",
                                                   submitted_at=time.time(), error=None,
                                                   platform_message="已提交，等待B站审核")
+                    self._schedule_result(p, 'submitted')
             except asyncio.CancelledError:
                 status = "uncertain" if self.store.publication(pid)["status"] == "submitting" else "failed"
                 self.store.update_publication(pid, status=status, error="任务中断；提交结果待核实" if status == "uncertain" else "上传已中断，尚未提交")
+                self._schedule_result(p, status)
                 raise
             except PublishError as exc:
                 self.store.update_publication(pid, status="uncertain" if exc.uncertain else "failed",
                                               error=str(exc), platform_code=exc.code)
+                self._schedule_result(p, 'uncertain' if exc.uncertain else 'failed', exc.code)
             except Exception as exc:
                 # Do not leak third-party exceptions containing URLs, cookies or headers.
                 status = "uncertain" if self.store.publication(pid)["status"] == "submitting" else "failed"
                 message = str(exc) if isinstance(exc, ValueError) else "投稿处理失败，请检查账号状态后重试"
                 self.store.update_publication(pid, status=status, error=message)
+                self._schedule_result(p, status)
             finally:
                 if frozen is not None:
                     frozen.cleanup()

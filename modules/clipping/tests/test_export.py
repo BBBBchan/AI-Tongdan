@@ -187,7 +187,7 @@ async def test_export_relistens_to_exact_audio_without_changing_publication_evid
             {"start": .2, "end": .8, "text": "改正"},
             {"start": 1.5, "end": 2., "text": "的字幕"}],
             "model": subtitle_review.MODEL, "aligner": subtitle_review.ALIGNER,
-            "duration": 3., "timing_basis": "forced_alignment"})
+            "duration": 3., "timing_basis": "forced_alignment", "language_policy": "auto"})
 
     actual_review = subtitle_review.review_subtitles
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:

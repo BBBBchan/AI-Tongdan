@@ -1,9 +1,8 @@
-"""Clipper-owned long-form ASR beside its stronger live audio service.
+"""Clipper-owned subtitle ASR with the live service's automatic language policy.
 
-The local live service preserves the original authentication, short-request
-route, VAD and speaker behavior. The extra
-endpoint rereads source audio with a larger model and a forced aligner; it
-never silently substitutes the live model when that pass fails.
+Both routes use the same ASR model size. The offline instance processes bounded
+speech regions with a forced aligner; the live instance keeps its low latency
+window. Detected speech and language do not identify a person or audio source.
 """
 from __future__ import annotations
 
@@ -22,8 +21,12 @@ import wave
 
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
-from typing import Literal
+from pydantic import BaseModel, Field, field_validator
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from asr_language_policy import (ALIGNMENT_SUPPORTED_LANGUAGES, LANGUAGE_POLICY_VERSION, SUPPORTED_LANGUAGES,
+    VAD_OPTIONS, aggregate_language, detected_language, normalize_language,
+    policy_metadata)
 
 ROOT = Path(__file__).resolve().parents[1]
 LIVE_SERVICE = ROOT / "deploy/live_audio_service.py"
@@ -34,12 +37,22 @@ MAX_ENCODED_BYTES = 4 * ((MAX_WAV_BYTES + 2) // 3)
 MAX_OFFLINE_BODY = MAX_ENCODED_BYTES + 32_768
 MODEL_NAME = "Qwen3-ASR-1.7B"
 ALIGNER_NAME = "Qwen3-ForcedAligner-0.6B"
+OFFLINE_SPEECH_WINDOW_SECONDS = 12
+
+
+class UnsupportedAlignmentLanguage(ValueError):
+    pass
 
 
 class TranscribeClipRequest(BaseModel):
     audio_base64: str = Field(min_length=1, max_length=MAX_ENCODED_BYTES)
     context: str = Field(default="", max_length=2000)
-    language: Literal["Chinese"] = "Chinese"
+    language: str | None = Field(default=None, max_length=30)
+
+    @field_validator("language", mode="before")
+    @classmethod
+    def language_policy(cls, value):
+        return normalize_language(value)
 
 
 def decode_clip(encoded: str) -> tuple[bytes, float]:
@@ -120,19 +133,53 @@ class OfflineEngine:
         with wave.open(io.BytesIO(raw), "rb") as reader:
             audio = np.frombuffer(reader.readframes(reader.getnframes()), dtype="<i2")
         audio = audio.astype(np.float32) / 32768.0
+        language = normalize_language(language)
         # Keep silence as silence. This is a speech-presence guard, not source
         # separation or speaker attribution; game voices remain audible speech.
         regions = self.speech_timestamps(
             torch.from_numpy(audio.copy()), self.vad, sampling_rate=SAMPLE_RATE,
-            threshold=0.55, min_speech_duration_ms=250, min_silence_duration_ms=180,
-            speech_pad_ms=80, return_seconds=False)
+            **VAD_OPTIONS, max_speech_duration_s=OFFLINE_SPEECH_WINDOW_SECONDS,
+            return_seconds=False)
+        previous = 0
+        for region in regions:
+            start, end = region["start"], region["end"]
+            if (type(start) is not int or type(end) is not int
+                    or not previous <= start < end <= len(audio)):
+                raise ValueError("Invalid speech regions")
+            previous = end
+        response = {"text": "", "words": [], "speech": bool(regions),
+                    "language": "unknown", "language_segments": [],
+                    "speech_intervals": [[r["start"] / SAMPLE_RATE, r["end"] / SAMPLE_RATE]
+                                         for r in regions],
+                    "source_attribution": "unknown", "source_separation": False,
+                    "segmentation": "vad_regions", **policy_metadata(language)}
         if not regions:
-            return {"text": "", "words": [], "speech": False}
-        result = self.model.transcribe(audio=(audio, SAMPLE_RATE), context=context,
-                                       language=language, return_time_stamps=True)[0]
+            return response
+        texts = []
+        for region in regions:
+            first, last = region["start"], region["end"]
+            chunk = audio[first:last]
+            # Qwen's transcribe API passes each result's detected language to
+            # its forced aligner. Auto therefore does not align a Japanese
+            # region as Chinese or use the draft transcript as expected text.
+            result = self.model.transcribe(audio=(chunk, SAMPLE_RATE), context=context,
+                                           language=language, return_time_stamps=True)[0]
+            words = aligned_words(result, len(chunk) / SAMPLE_RATE)
+            detected = detected_language(getattr(result, "language", None))
+            text = str(result.text or "").strip()
+            if text and detected not in ALIGNMENT_SUPPORTED_LANGUAGES:
+                raise UnsupportedAlignmentLanguage("offline_alignment_language_unsupported")
+            response["language_segments"].append({"start": first / SAMPLE_RATE,
+                "end": last / SAMPLE_RATE, "language": detected, "text": text})
+            response["words"].extend({**word, "start": word["start"] + first / SAMPLE_RATE,
+                "end": word["end"] + first / SAMPLE_RATE, "language": detected}
+                for word in words)
+            if text:
+                texts.append(text)
         torch.cuda.synchronize()
-        words = aligned_words(result, duration)
-        return {"text": str(result.text or "").strip(), "words": words, "speech": bool(words)}
+        response["text"] = " ".join(texts)
+        response["language"] = aggregate_language(response["language_segments"])
+        return response
 
 
 def load_legacy_service():
@@ -219,7 +266,12 @@ def create_app(legacy=None, *, engine_factory=OfflineEngine, model_dir=None, ali
                 "offline_busy": offline_lock.locked(),
                 "offline_model": MODEL_NAME, "offline_aligner": ALIGNER_NAME,
                 "offline_max_audio_seconds": MAX_SECONDS,
-                "offline_timing_basis": "forced_alignment", "offline_service_version": 1}
+                "offline_timing_basis": "forced_alignment", "offline_service_version": 2,
+                "online_language_policy": "auto", "offline_language_policy": "auto",
+                "language_policy_version": LANGUAGE_POLICY_VERSION,
+                "offline_speech_window_seconds": OFFLINE_SPEECH_WINDOW_SECONDS,
+                "supported_languages": list(SUPPORTED_LANGUAGES),
+                "alignment_supported_languages": list(ALIGNMENT_SUPPORTED_LANGUAGES)}
 
     def infer(raw, duration, context, language):
         if state["engine"] is None:
@@ -254,7 +306,8 @@ def create_app(legacy=None, *, engine_factory=OfflineEngine, model_dir=None, ali
         try:
             result = await asyncio.shield(task)
             state["last_error"] = None
-            return {**result, "model": MODEL_NAME, "aligner": ALIGNER_NAME,
+            return {**result, **policy_metadata(request.language),
+                    "model": MODEL_NAME, "aligner": ALIGNER_NAME,
                     "duration": duration, "timing_basis": "forced_alignment"}
         except asyncio.CancelledError:
             # A disconnected caller cannot release the GPU while its worker is
@@ -269,6 +322,9 @@ def create_app(legacy=None, *, engine_factory=OfflineEngine, model_dir=None, ali
             if task.done() and not task.cancelled():
                 task.exception()  # Retrieve a worker error without exposing it.
             raise
+        except UnsupportedAlignmentLanguage:
+            state["last_error"] = "offline_alignment_language_unsupported"
+            raise HTTPException(422, "offline_alignment_language_unsupported") from None
         except Exception as exc:
             state["last_error"] = "offline_transcription_failed"
             print("Offline transcription failure:", type(exc).__name__, flush=True)
